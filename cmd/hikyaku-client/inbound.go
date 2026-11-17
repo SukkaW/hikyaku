@@ -7,10 +7,10 @@ import (
 	"io"
 	"log"
 	"net"
-	"net/netip"
 	"sync/atomic"
 	"time"
 
+	"github.com/SukkaW/hikyaku/client"
 	"github.com/SukkaW/hikyaku/proxy"
 	"github.com/things-go/go-socks5"
 	"github.com/things-go/go-socks5/statute"
@@ -30,7 +30,7 @@ var udpTimeouts = map[int]time.Duration{
 var errNotConn = errors.New("SOCKS5 writer is not a connection")
 
 type inbound struct {
-	pool *pool
+	client *client.Client
 }
 
 func (h *inbound) serve(ln net.Listener) error {
@@ -50,12 +50,12 @@ func (remoteResolver) Resolve(ctx context.Context, _ string) (context.Context, n
 	return ctx, nil, nil
 }
 
-func (h *inbound) connect(_ context.Context, writer io.Writer, request *socks5.Request) error {
+func (h *inbound) connect(ctx context.Context, writer io.Writer, request *socks5.Request) error {
 	conn, ok := writer.(net.Conn)
 	if !ok {
 		return errNotConn
 	}
-	stream, err := newReplayStream(h, toAddr(*request.DestAddr))
+	stream, err := h.client.DialContext(ctx, "tcp", request.DestAddr.String())
 	if err != nil {
 		socks5.SendReply(writer, statute.RepHostUnreachable, nil)
 		return err
@@ -76,7 +76,7 @@ func (h *inbound) connect(_ context.Context, writer io.Writer, request *socks5.R
 // as long as the client's control connection (RFC 1928 section 7), or until no
 // packet has passed in either direction for its idle timeout (see udpIdle), and
 // udpTimeout before its first packet.
-func (h *inbound) associate(_ context.Context, writer io.Writer, request *socks5.Request) error {
+func (h *inbound) associate(ctx context.Context, writer io.Writer, request *socks5.Request) error {
 	conn, ok := writer.(net.Conn)
 	if !ok {
 		return errNotConn
@@ -93,16 +93,12 @@ func (h *inbound) associate(_ context.Context, writer io.Writer, request *socks5
 		return err
 	}
 	defer udp.Close()
-	_, stream, err := h.pool.openStream()
+	stream, err := h.client.ListenPacket(ctx)
 	if err != nil {
 		socks5.SendReply(writer, statute.RepServerFailure, nil)
 		return err
 	}
 	defer stream.Close()
-	if _, err := stream.Write(proxy.UDPRequest); err != nil {
-		socks5.SendReply(writer, statute.RepServerFailure, nil)
-		return err
-	}
 	if err := socks5.SendReply(writer, statute.RepSuccess, udp.LocalAddr()); err != nil {
 		return err
 	}
@@ -136,7 +132,7 @@ func (h *inbound) associate(_ context.Context, writer io.Writer, request *socks5
 			client.Store(from)
 			active.Store(time.Now().UnixNano())
 			idle = udpIdle(idle, d.DstAddr.Port)
-			if err := proxy.WritePacket(stream, toAddr(d.DstAddr), d.Data); err != nil {
+			if _, err := stream.WriteTo(d.Data, socksAddr{&d.DstAddr}); err != nil {
 				if errors.Is(err, proxy.ErrBadPacket) {
 					continue
 				}
@@ -148,10 +144,7 @@ func (h *inbound) associate(_ context.Context, writer io.Writer, request *socks5
 		defer conn.Close()
 		buf := make([]byte, proxy.MaxPacket)
 		for {
-			source, payload, err := proxy.ReadPacket(stream, buf)
-			if errors.Is(err, proxy.ErrBadPacket) {
-				continue
-			}
+			n, source, err := stream.ReadFrom(buf)
 			if err != nil {
 				var failed *proxy.ResultError
 				if errors.As(err, &failed) {
@@ -160,7 +153,7 @@ func (h *inbound) associate(_ context.Context, writer io.Writer, request *socks5
 				return
 			}
 			if to := client.Load(); to != nil {
-				reply := statute.Datagram{DstAddr: toSpec(source), Data: payload}
+				reply := statute.Datagram{DstAddr: toSpec(source), Data: buf[:n]}
 				if _, err := udp.WriteToUDP(reply.Bytes(), to); err == nil {
 					active.Store(time.Now().UnixNano())
 				}
@@ -182,21 +175,20 @@ func udpIdle(current time.Duration, port int) time.Duration {
 	return max(current, timeout)
 }
 
-func toAddr(spec statute.AddrSpec) proxy.Addr {
-	if spec.FQDN != "" {
-		return proxy.Addr{Domain: spec.FQDN, Port: uint16(spec.Port)}
-	}
-	ip, _ := netip.AddrFromSlice(spec.IP)
-	return proxy.Addr{IP: ip.Unmap(), Port: uint16(spec.Port)}
-}
+// socksAddr is a SOCKS5 UDP destination as a net.Addr; a domain name stays unresolved.
+type socksAddr struct{ *statute.AddrSpec }
 
-func toSpec(addr proxy.Addr) statute.AddrSpec {
-	if addr.Domain != "" {
-		return statute.AddrSpec{FQDN: addr.Domain, Port: int(addr.Port), AddrType: statute.ATYPDomain}
+func (socksAddr) Network() string { return "udp" }
+
+func toSpec(addr net.Addr) statute.AddrSpec {
+	u, ok := addr.(*net.UDPAddr)
+	if !ok {
+		spec, _ := statute.ParseAddrSpec(addr.String())
+		return spec
 	}
-	spec := statute.AddrSpec{IP: addr.IP.AsSlice(), Port: int(addr.Port), AddrType: statute.ATYPIPv6}
-	if addr.IP.Is4() {
-		spec.AddrType = statute.ATYPIPv4
+	spec := statute.AddrSpec{IP: u.IP, Port: u.Port, AddrType: statute.ATYPIPv6}
+	if ip := u.IP.To4(); ip != nil {
+		spec.IP, spec.AddrType = ip, statute.ATYPIPv4
 	}
 	return spec
 }

@@ -1,9 +1,9 @@
-package main
+package client
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
-	"log"
 	"net"
 	"slices"
 	"sync"
@@ -71,6 +71,7 @@ type carrier struct {
 	lastStream atomic.Int64           // unix nanoseconds when a stream last closed
 	goaway     atomic.Pointer[string] // the server's reason, once it sent GOAWAY
 	pingNow    chan bool              // asks for a ping; true if the carrier is quiet
+	retired    atomic.Bool            // closed for carrying no stream, so its slot is not redialed
 
 	mu         sync.Mutex
 	unanswered map[*replayStream]struct{}
@@ -95,20 +96,40 @@ type sample struct {
 
 // pool opens carriers on demand, up to a fixed number of slots; an opened slot is
 // nil while its carrier is down and keeps being redialed. Silent carriers wait on
-// standby until their slot has a replacement.
+// standby until their slot has a replacement. A slot closes again only once its
+// carrier has gone idle, as set by idleTimeout and closeIdle.
 type pool struct {
-	server   string
-	psk      []byte
+	server string
+	psk    []byte
+	dialer func(ctx context.Context, network, address string) (net.Conn, error)
+	logf   func(level Level, format string, args ...any)
+	// idleTimeout closes a carrier that has carried no stream for this long; 0 never does.
+	idleTimeout time.Duration
+	closeIdle   atomic.Bool // close each carrier shortly after its last stream ends
+	ctx         context.Context
+	cancel      context.CancelFunc
+
 	mu       sync.Mutex
 	carriers []*carrier
 	standby  []*carrier
-	opened   int
+	opened   []bool        // slots being maintained
 	changed  chan struct{} // closed and replaced whenever a carrier becomes usable
 	probing  atomic.Bool
 }
 
 func newPool(server string, psk []byte, carriers int) *pool {
-	return &pool{server: server, psk: psk, carriers: make([]*carrier, carriers), changed: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &pool{
+		server:   server,
+		psk:      psk,
+		dialer:   (&net.Dialer{}).DialContext,
+		logf:     func(Level, string, ...any) {},
+		ctx:      ctx,
+		cancel:   cancel,
+		carriers: make([]*carrier, carriers),
+		opened:   make([]bool, carriers),
+		changed:  make(chan struct{}),
+	}
 }
 
 // warm opens the first carrier before any request, so one that arrives a round trip
@@ -117,16 +138,16 @@ func newPool(server string, psk []byte, carriers int) *pool {
 func (p *pool) warm() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.opened == 0 {
+	if !slices.Contains(p.opened, true) {
 		p.grow()
 	}
 }
 
 // grow starts maintaining one more slot; the caller holds p.mu.
 func (p *pool) grow() {
-	if p.opened < len(p.carriers) {
-		go p.maintain(p.opened)
-		p.opened++
+	if slot := slices.Index(p.opened, false); slot >= 0 && p.ctx.Err() == nil {
+		p.opened[slot] = true
+		go p.maintain(slot)
 	}
 }
 
@@ -135,35 +156,50 @@ func (p *pool) maintain(slot int) {
 	for {
 		c, err := p.dial()
 		if err != nil {
-			log.Printf("carrier %d: %v", slot, err)
+			if p.ctx.Err() != nil {
+				return
+			}
+			p.logf(LevelWarn, "carrier %d: %v", slot, err)
 			backoff = min(max(2*backoff, minBackoff), maxBackoff)
-			time.Sleep(backoff)
+			if !p.sleep(backoff) {
+				return
+			}
 			continue
 		}
 		c.slot = slot
 		p.set(slot, c)
-		log.Printf("carrier %d: ready", slot)
+		p.logf(LevelInfo, "carrier %d: ready", slot)
 		v := p.watch(c)
+		if p.ctx.Err() != nil {
+			return
+		}
 		silent := v == silent || v == noAck
 		switch {
+		case c.retired.Load():
+			c.session.Close()
+			p.mu.Lock()
+			p.carriers[slot], p.opened[slot] = nil, false
+			p.mu.Unlock()
+			p.logf(LevelDebug, "carrier %d: idle after %s, closing", slot, c.lifetime())
+			return
 		case v == goingAway:
 			// The server keeps serving the carrier's streams, so they stay where they are.
 			p.toStandby(c)
-			log.Printf("carrier %d: %s after %s, standing by", slot, *c.goaway.Load(), c.lifetime())
+			p.logf(LevelInfo, "carrier %d: %s after %s, standing by", slot, *c.goaway.Load(), c.lifetime())
 			go p.retire(c)
 		case v == slow:
 			p.toStandby(c)
 			c.moveUnanswered()
-			log.Printf("carrier %d: slower than the best other carrier while quiet for %d checks after %s, standing by",
+			p.logf(LevelInfo, "carrier %d: slower than the best other carrier while quiet for %d checks after %s, standing by",
 				slot, slowStrikes, c.lifetime())
 			go p.retire(c)
 		case silent && c.conn.Acked():
 			p.toStandby(c)
 			c.moveUnanswered()
 			if v == noAck {
-				log.Printf("carrier %d: acknowledgement overdue by %s after %s, standing by", slot, c.replyDeadline(), c.lifetime())
+				p.logf(LevelWarn, "carrier %d: acknowledgement overdue by %s after %s, standing by", slot, c.replyDeadline(), c.lifetime())
 			} else {
-				log.Printf("carrier %d: silent for %s after %s, standing by", slot, c.replyDeadline(), c.lifetime())
+				p.logf(LevelWarn, "carrier %d: silent for %s after %s, standing by", slot, c.replyDeadline(), c.lifetime())
 			}
 			go p.retire(c)
 		case silent:
@@ -171,10 +207,10 @@ func (p *pool) maintain(slot int) {
 			// its streams now lets apps retry instead of waiting on a dead standby.
 			p.set(slot, nil)
 			c.session.Close()
-			log.Printf("carrier %d: no acknowledgement after %s, closing", slot, c.lifetime())
+			p.logf(LevelWarn, "carrier %d: no acknowledgement after %s, closing", slot, c.lifetime())
 		default:
 			p.set(slot, nil)
-			log.Printf("carrier %d: closed after %s: %s", slot, c.lifetime(), c.closeReason())
+			p.logf(LevelInfo, "carrier %d: closed after %s: %s", slot, c.lifetime(), c.closeReason())
 		}
 		// With 0-RTT a dial succeeds before the server answers, so a carrier it never
 		// acknowledged, such as one with the wrong PSK, counts as a failed dial. One sent
@@ -185,8 +221,22 @@ func (p *pool) maintain(slot int) {
 			backoff = 0
 		} else {
 			backoff = min(max(2*backoff, minBackoff), maxBackoff)
-			time.Sleep(backoff)
+			if !p.sleep(backoff) {
+				return
+			}
 		}
+	}
+}
+
+// sleep waits for d and reports false if the client closed meanwhile.
+func (p *pool) sleep(d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-p.ctx.Done():
+		return false
 	}
 }
 
@@ -212,15 +262,19 @@ func (p *pool) toStandby(c *carrier) {
 	p.mu.Unlock()
 }
 
+// replaced reports whether a standby carrier's slot has an acknowledged carrier
+// again, or has closed.
 func (p *pool) replaced(slot int) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	c := p.carriers[slot]
-	return c != nil && c.conn.Acked()
+	return c != nil && c.conn.Acked() || !p.opened[slot]
 }
 
 func (p *pool) dial() (*carrier, error) {
-	conn, err := net.DialTimeout("tcp", p.server, dialTimeout)
+	ctx, cancel := context.WithTimeout(p.ctx, dialTimeout)
+	conn, err := p.dialer(ctx, "tcp", p.server)
+	cancel()
 	if err != nil {
 		return nil, err
 	}
@@ -436,8 +490,8 @@ const (
 
 // watch pings the carrier and reports why it should leave its slot: its session
 // closed, the server is going away, a ping went unanswered, a stream's
-// acknowledgement is overdue, or it stayed clearly slower than the best other carrier
-// for slowStrikes checks in a row.
+// acknowledgement is overdue, it stayed clearly slower than the best other carrier
+// for slowStrikes checks in a row, or it went idle, which marks it retired.
 func (p *pool) watch(c *carrier) verdict {
 	tick := time.NewTicker(healthCheck)
 	defer tick.Stop()
@@ -448,6 +502,9 @@ func (p *pool) watch(c *carrier) verdict {
 		select {
 		case <-c.session.CloseChan():
 			return closed
+		case <-p.ctx.Done():
+			c.session.Close()
+			return closed
 		case <-tick.C:
 			now := time.Now()
 			// smux reports a dead connection to its streams but leaves the session open.
@@ -457,6 +514,10 @@ func (p *pool) watch(c *carrier) verdict {
 			}
 			if c.goaway.Load() != nil {
 				return goingAway
+			}
+			if p.idle(c, now) {
+				c.retired.Store(true)
+				return closed
 			}
 			sinceStream := now.Sub(time.Unix(0, c.lastStream.Load()))
 			// Ticks are healthCheck apart, so half a tick of slack keeps a tick that lands
@@ -503,11 +564,27 @@ func (p *pool) watch(c *carrier) verdict {
 				c.mu.Lock()
 				srtt := c.srtt
 				c.mu.Unlock()
-				log.Printf("carrier %d: rtt %s, reply deadline %s, %d streams", c.slot, srtt.Round(time.Millisecond),
+				p.logf(LevelDebug, "carrier %d: rtt %s, reply deadline %s, %d streams", c.slot, srtt.Round(time.Millisecond),
 					c.replyDeadline().Round(time.Millisecond), c.session.NumStreams())
 			}
 		}
 	}
+}
+
+// idle reports whether c should close for carrying no stream: shortly after its last
+// stream ended while idle carriers are not kept, or once idleTimeout has passed.
+func (p *pool) idle(c *carrier, now time.Time) bool {
+	if c.session.NumStreams() > 0 {
+		return false
+	}
+	since := now.Sub(c.ready)
+	if last := c.lastStream.Load(); last > c.ready.UnixNano() {
+		since = now.Sub(time.Unix(0, last))
+	}
+	if p.closeIdle.Load() {
+		return since >= healthCheck
+	}
+	return p.idleTimeout > 0 && since >= p.idleTimeout
 }
 
 // slower reports whether c's quiet round trips sit clearly above the best other
@@ -567,15 +644,15 @@ func (p *pool) probeOutage() {
 	}
 	go func() {
 		defer p.probing.Store(false)
-		log.Printf("link: no carrier answered a ping in time, probing")
-		for p.linkQuiet() {
+		p.logf(LevelWarn, "link: no carrier answered a ping in time, probing")
+		for p.ctx.Err() == nil && p.linkQuiet() {
 			c, err := p.dial()
 			if err != nil {
-				time.Sleep(minBackoff)
+				p.sleep(minBackoff)
 				continue
 			}
 			deadline := time.Now().Add(probeWait)
-			for !c.conn.Acked() && !c.session.IsClosed() && time.Now().Before(deadline) {
+			for !c.conn.Acked() && !c.session.IsClosed() && time.Now().Before(deadline) && p.ctx.Err() == nil {
 				time.Sleep(carrierPoll)
 			}
 			if !c.conn.Acked() {
@@ -586,7 +663,7 @@ func (p *pool) probeOutage() {
 			p.standby = append(p.standby, c)
 			p.wake()
 			p.mu.Unlock()
-			log.Printf("link: probe acknowledged, outage over")
+			p.logf(LevelInfo, "link: probe acknowledged, outage over")
 			go p.retire(c)
 			return
 		}
@@ -608,7 +685,10 @@ func (p *pool) retire(c *carrier) {
 	for {
 		select {
 		case <-c.session.CloseChan():
-			log.Printf("carrier %d: standby closed after %s: %s", c.slot, c.lifetime(), c.closeReason())
+			p.logf(LevelInfo, "carrier %d: standby closed after %s: %s", c.slot, c.lifetime(), c.closeReason())
+			return
+		case <-p.ctx.Done():
+			c.session.Close()
 			return
 		case <-tick.C:
 			if c.conn.ReadErr() != nil {
@@ -617,12 +697,12 @@ func (p *pool) retire(c *carrier) {
 			}
 			if c.session.NumStreams() == 0 && p.replaced(c.slot) {
 				c.session.Close()
-				log.Printf("carrier %d: standby retired after %s", c.slot, c.lifetime())
+				p.logf(LevelDebug, "carrier %d: standby retired after %s", c.slot, c.lifetime())
 				return
 			}
 			if c.pongOverdue(deadAfter) {
 				c.session.Close()
-				log.Printf("carrier %d: standby closed after %s: no pong for %s", c.slot, c.lifetime(), deadAfter)
+				p.logf(LevelWarn, "carrier %d: standby closed after %s: no pong for %s", c.slot, c.lifetime(), deadAfter)
 				return
 			}
 			c.ping(time.Now())
@@ -631,11 +711,18 @@ func (p *pool) retire(c *carrier) {
 }
 
 // openStream waits for a usable carrier when none is ready yet, such as right
-// after start or an outage, so the stream rides the new carrier's first flight.
-func (p *pool) openStream() (*carrier, *carrierStream, error) {
+// after start or an outage, so the stream rides the new carrier's first flight. It
+// waits up to carrierWait, and no longer than ctx allows.
+func (p *pool) openStream(ctx context.Context) (*carrier, *carrierStream, error) {
 	deadline := time.NewTimer(carrierWait)
 	defer deadline.Stop()
 	for {
+		if p.ctx.Err() != nil {
+			return nil, nil, net.ErrClosed
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		// Taken before pick, so a carrier that appears in between still wakes us.
 		p.mu.Lock()
 		changed := p.changed
@@ -652,6 +739,8 @@ func (p *pool) openStream() (*carrier, *carrierStream, error) {
 		case <-time.After(healthCheck):
 		case <-deadline.C:
 			return nil, nil, errNoCarrier
+		case <-ctx.Done():
+		case <-p.ctx.Done():
 		}
 	}
 }
@@ -659,14 +748,15 @@ func (p *pool) openStream() (*carrier, *carrierStream, error) {
 func (p *pool) pick() *carrier {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.opened == 0 {
+	if !slices.Contains(p.opened, true) {
 		p.grow()
 	}
 	best := quickest(p.carriers)
-	if best != nil && (best.session.NumStreams() > 0 || !p.spare(best)) {
+	if best != nil && !p.closeIdle.Load() && (best.session.NumStreams() > 0 || !p.spare(best)) {
 		// Keep an idle carrier in reserve: open another in the background as soon as
 		// this one takes a stream, so a request that arrives during a long download
-		// gets a carrier of its own instead of queueing behind it.
+		// gets a carrier of its own instead of queueing behind it. Unless idle carriers
+		// are kept, there is no reserve.
 		p.grow()
 	}
 	if best == nil {
@@ -684,8 +774,8 @@ func (p *pool) pick() *carrier {
 // spare reports whether a slot other than c's has an idle carrier or is still
 // opening one; the caller holds p.mu.
 func (p *pool) spare(c *carrier) bool {
-	for slot := range p.opened {
-		if slot == c.slot {
+	for slot, opened := range p.opened {
+		if !opened || slot == c.slot {
 			continue
 		}
 		if o := p.carriers[slot]; o == nil || !o.conn.Acked() || o.session.NumStreams() == 0 {
@@ -693,6 +783,38 @@ func (p *pool) spare(c *carrier) bool {
 		}
 	}
 	return false
+}
+
+// reset closes every carrier, ending its streams; open slots redial at once.
+func (p *pool) reset() {
+	p.mu.Lock()
+	carriers := slices.Concat(p.carriers, p.standby)
+	p.mu.Unlock()
+	for _, c := range carriers {
+		if c != nil {
+			c.session.Close()
+		}
+	}
+}
+
+// closeIdleCarriers closes the carriers that have no streams, and their slots.
+func (p *pool) closeIdleCarriers() {
+	p.mu.Lock()
+	carriers := slices.Concat(p.carriers, p.standby)
+	p.mu.Unlock()
+	for _, c := range carriers {
+		if c != nil && c.session.NumStreams() == 0 {
+			c.retired.Store(true)
+			c.session.Close()
+		}
+	}
+}
+
+// close ends every carrier and the goroutines that keep them, without waiting for
+// any of them.
+func (p *pool) close() {
+	p.cancel()
+	p.reset()
 }
 
 func fewestStreams(carriers []*carrier, eligible func(*carrier) bool) *carrier {

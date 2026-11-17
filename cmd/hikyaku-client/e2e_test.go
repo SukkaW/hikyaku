@@ -12,10 +12,12 @@ import (
 	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/SukkaW/hikyaku/client"
 	"github.com/things-go/go-socks5/statute"
 )
 
@@ -58,13 +60,25 @@ func startServer(t testing.TB, psk string) string {
 
 func startClient(t testing.TB, server string, psk []byte) socksClient {
 	t.Helper()
-	p := newPool(server, psk, 2)
+	host, port, err := net.SplitHostPort(server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	portNumber, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := client.New(client.Config{Server: host, Port: uint16(portNumber), PSK: string(psk), MaxCarriers: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close() })
-	go (&inbound{pool: p}).serve(ln)
+	go (&inbound{client: c}).serve(ln)
 	return socksClient{addr: ln.Addr().String()}
 }
 

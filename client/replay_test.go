@@ -1,4 +1,4 @@
-package main
+package client
 
 import (
 	"bytes"
@@ -61,16 +61,9 @@ func TestReplay(t *testing.T) {
 	closeSession := func(c *carrier) { c.session.Close() }
 	run := func(t *testing.T, firstFlight []byte, kill func(*carrier)) (net.Conn, <-chan []byte) {
 		p := newPool(server, []byte(psk), 2)
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { ln.Close() })
-		go (&inbound{pool: p}).serve(ln)
-		client := socksClient{addr: ln.Addr().String()}
-
+		t.Cleanup(p.close)
 		origin, received := stallingOrigin(t, len(firstFlight))
-		conn, err := client.DialContext(context.Background(), "tcp", origin)
+		conn, err := (&Client{pool: p}).DialContext(context.Background(), "tcp", origin)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -144,13 +137,8 @@ func TestCutOffResponseIsReset(t *testing.T) {
 	rand.Read(key)
 	psk := base64.StdEncoding.EncodeToString(key)
 	p := newPool(startServer(t, psk), []byte(psk), 2)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-	go (&inbound{pool: p}).serve(ln)
-	client := socksClient{addr: ln.Addr().String()}
+	t.Cleanup(p.close)
+	client := &Client{pool: p}
 
 	origin, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -242,7 +230,7 @@ func TestAbandonResetsStream(t *testing.T) {
 	p := newPool(ln.Addr().String(), psk, 1)
 	p.warm()
 	waitFor(t, "the carrier acknowledged", func() bool { return p.acked() == 1 })
-	r, err := newReplayStream(&inbound{pool: p}, proxy.Addr{Domain: "example.com", Port: 443})
+	r, err := newReplayStream(context.Background(), p, proxy.Addr{Domain: "example.com", Port: 443})
 	if err != nil {
 		t.Fatal(err)
 	}

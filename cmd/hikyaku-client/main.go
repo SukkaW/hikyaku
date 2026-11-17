@@ -4,6 +4,9 @@ import (
 	"flag"
 	"log"
 	"net"
+	"strconv"
+
+	"github.com/SukkaW/hikyaku/client"
 )
 
 func main() {
@@ -22,13 +25,30 @@ func main() {
 	if *carriers < 1 {
 		log.Fatal("-carriers must be at least 1")
 	}
+	host, port, err := net.SplitHostPort(*server)
+	if err != nil {
+		log.Fatal("-server: ", err)
+	}
+	portNumber, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		log.Fatalf("-server: invalid port %q", port)
+	}
+	c, err := client.New(client.Config{
+		Server:      host,
+		Port:        uint16(portNumber),
+		PSK:         *psk,
+		MaxCarriers: *carriers,
+		Logf:        func(_ client.Level, format string, args ...any) { log.Printf(format, args...) },
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		log.Fatal(err)
 	}
 	log.Printf("SOCKS5 listening on %s", ln.Addr())
-	p := newPool(*server, []byte(*psk), *carriers)
-	p.warm()
-	h := &inbound{pool: p}
+	c.Warm()
+	h := &inbound{client: c}
 	log.Fatal(h.serve(ln))
 }

@@ -1,8 +1,8 @@
-package main
+package client
 
 import (
+	"context"
 	"errors"
-	"log"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -26,7 +26,7 @@ const (
 // Only streams that start with a TLS handshake record replay: resending one just
 // starts a fresh TLS session at the origin, while a plain request could run twice.
 type replayStream struct {
-	h           *inbound
+	pool        *pool
 	destination proxy.Addr
 
 	stream     atomic.Pointer[carrierStream]
@@ -46,9 +46,9 @@ type replayStream struct {
 	writeClosed bool
 }
 
-func newReplayStream(h *inbound, destination proxy.Addr) (*replayStream, error) {
-	r := &replayStream{h: h, destination: destination}
-	if err := r.attach(); err != nil {
+func newReplayStream(ctx context.Context, p *pool, destination proxy.Addr) (*replayStream, error) {
+	r := &replayStream{pool: p, destination: destination}
+	if err := r.attach(ctx); err != nil {
 		return nil, err
 	}
 	return r, nil
@@ -56,8 +56,8 @@ func newReplayStream(h *inbound, destination proxy.Addr) (*replayStream, error) 
 
 // attach opens a stream on the best carrier. A replay resends the request with what
 // the app already sent; a new stream holds its request for the app's first bytes.
-func (r *replayStream) attach() error {
-	c, s, err := r.h.pool.openStream()
+func (r *replayStream) attach(ctx context.Context) error {
+	c, s, err := r.pool.openStream(ctx)
 	if err != nil {
 		return err
 	}
@@ -144,7 +144,7 @@ func (r *replayStream) Read(b []byte) (int, error) {
 		}
 		var failed *proxy.ResultError
 		if errors.As(err, &failed) {
-			log.Printf("%s: %v", r.destination, err)
+			r.pool.logf(LevelDebug, "%s: %v", r.destination, err)
 			return n, err
 		}
 		r.mu.Lock()
@@ -174,7 +174,8 @@ func (r *replayStream) replayLocked(s *carrierStream) bool {
 		// abandon closes a moving stream itself, after its RESET.
 		s.Close()
 	}
-	if err := r.attach(); err != nil {
+	// The app's dial has returned, so only the client's lifetime bounds the move.
+	if err := r.attach(r.pool.ctx); err != nil {
 		return false
 	}
 	if r.writeClosed {

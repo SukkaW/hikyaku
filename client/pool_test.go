@@ -1,7 +1,8 @@
-package main
+package client
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -19,22 +20,20 @@ func TestPoolKeepsSpare(t *testing.T) {
 	p := newPool(startServer(t, psk), []byte(psk), 4)
 
 	// The first stream rides the first carrier while it is still unacknowledged.
-	_, first, err := p.openStream()
+	_, first, err := p.openStream(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	first.Close()
 	waitFor(t, "first carrier acknowledged", func() bool { return p.acked() >= 1 })
 
-	_, second, err := p.openStream()
+	_, second, err := p.openStream(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer second.Close()
 	waitFor(t, "an idle spare beside the busy carrier", func() bool { return p.acked() >= 2 })
-	p.mu.Lock()
-	opened := p.opened
-	p.mu.Unlock()
+	opened := p.openSlots()
 	if opened != 2 {
 		t.Fatalf("opened %d slots, want 2: one busy carrier and one spare", opened)
 	}
@@ -43,13 +42,13 @@ func TestPoolKeepsSpare(t *testing.T) {
 func TestQuickestSkipsGoingAway(t *testing.T) {
 	psk := "goaway-pick-test"
 	p := newPool(startServer(t, psk), []byte(psk), 4)
-	_, first, err := p.openStream()
+	_, first, err := p.openStream(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	first.Close()
 	waitFor(t, "first carrier acknowledged", func() bool { return p.acked() >= 1 })
-	_, second, err := p.openStream()
+	_, second, err := p.openStream(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +81,7 @@ func TestQuickestSkipsGoingAway(t *testing.T) {
 func TestPickSkipsGoingAway(t *testing.T) {
 	psk := "goaway-fallback-test"
 	p := newPool(startServer(t, psk), []byte(psk), 1)
-	p.opened = 1 // the test supplies the carrier itself, so no health check moves it
+	p.opened[0] = true // the test supplies the carrier itself, so no health check moves it
 	c, err := p.dial()
 	if err != nil {
 		t.Fatal(err)
@@ -101,9 +100,7 @@ func TestPoolWarm(t *testing.T) {
 	p := newPool(startServer(t, psk), []byte(psk), 4)
 	p.warm()
 	waitFor(t, "the first carrier acknowledged without any request", func() bool { return p.acked() == 1 })
-	p.mu.Lock()
-	opened := p.opened
-	p.mu.Unlock()
+	opened := p.openSlots()
 	if opened != 1 {
 		t.Fatalf("opened %d slots, want 1", opened)
 	}
@@ -136,7 +133,7 @@ func TestOpenStreamRetriesAnotherCarrier(t *testing.T) {
 	broken.conn.Conn.(*net.TCPConn).CloseWrite()
 
 	p := newPool(startServer(t, psk), []byte(psk), 2)
-	p.opened = 2 // the test supplies the carriers itself
+	p.opened[0], p.opened[1] = true, true // the test supplies the carriers itself
 	p.set(0, broken)
 	type opened struct {
 		c   *carrier
@@ -144,7 +141,7 @@ func TestOpenStreamRetriesAnotherCarrier(t *testing.T) {
 	}
 	done := make(chan opened, 1)
 	go func() {
-		c, s, err := p.openStream()
+		c, s, err := p.openStream(context.Background())
 		if err == nil {
 			s.Close()
 		}
@@ -183,7 +180,7 @@ func TestPoolWarmBurst(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, s, err := p.openStream()
+			_, s, err := p.openStream(context.Background())
 			if err != nil {
 				t.Error(err)
 				return
@@ -199,10 +196,10 @@ func TestPoolWarmBurst(t *testing.T) {
 func TestPoolWakesWaiters(t *testing.T) {
 	psk := "wake-waiters-test"
 	p := newPool(startServer(t, psk), []byte(psk), 1)
-	p.opened = 1 // the test supplies the carrier itself, so it decides when one appears
+	p.opened[0] = true // the test supplies the carrier itself, so it decides when one appears
 	done := make(chan error, 1)
 	go func() {
-		_, s, err := p.openStream()
+		_, s, err := p.openStream(context.Background())
 		if err == nil {
 			s.Close()
 		}
@@ -227,6 +224,18 @@ func TestPoolWakesWaiters(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("waiter never woke")
 	}
+}
+
+func (p *pool) openSlots() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, opened := range p.opened {
+		if opened {
+			n++
+		}
+	}
+	return n
 }
 
 func (p *pool) acked() int {
@@ -488,7 +497,7 @@ func TestDataKeepsCarrierAlive(t *testing.T) {
 	p.warm()
 	waitFor(t, "the carrier acknowledged", func() bool { return p.acked() == 1 })
 	// Opened through the pool, so its acknowledgement is awaited as well.
-	if _, _, err := p.openStream(); err != nil {
+	if _, _, err := p.openStream(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	// The server answers no pings and acknowledges no stream but keeps sending data,
