@@ -9,7 +9,9 @@
 # Results go outside the repository, which the build copies in.
 FROM golang:1.27-alpine AS build
 WORKDIR /src
-COPY go.mod go.sum ./
+COPY go.work go.work.sum go.mod go.sum ./
+COPY cmd/go.mod cmd/go.sum ./cmd/
+COPY tools/netsim/go.mod tools/netsim/go.sum ./tools/netsim/
 RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 go build -o /out/ ./cmd/hikyaku-server ./cmd/hikyaku-client ./tools/netsim

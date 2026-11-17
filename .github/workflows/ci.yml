@@ -17,7 +17,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version-file: go.work
+          cache-dependency-path: "**/go.sum"
       - name: gofmt
         run: |
           unformatted=$(gofmt -l .)
@@ -25,5 +26,18 @@ jobs:
             echo "$unformatted"
             exit 1
           fi
+      - run: go vet ./... ./cmd/... ./tools/netsim/...
+      - run: go test -race ./... ./cmd/...
+
+  library:
+    # The library alone, on the oldest Go its go.mod allows.
+    runs-on: ubuntu-latest
+    env:
+      GOWORK: "off"
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
       - run: go vet ./...
-      - run: go test -race ./...
