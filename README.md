@@ -98,6 +98,31 @@ hikyaku = external, exec = "/opt/homebrew/bin/hikyaku-client", args = "-listen",
 - `addresses` takes the server's IP address, not a hostname.
 - `udp-relay = true` allows hikyaku to relay Surge's UDP traffic as well.
 
+**Go library**
+
+The client is also a Go package for programs that dial through hikyaku themselves. It requires Go 1.22 or later.
+
+```sh
+go get github.com/SukkaW/hikyaku/client
+```
+
+```go
+c, err := client.New(client.Config{
+	Server: "203.0.113.10",
+	Port:   8444,
+	PSK:    "your-psk",
+})
+if err != nil {
+	return err
+}
+defer c.Close()
+
+// Same signature as (*net.Dialer).DialContext
+conn, err := c.DialContext(ctx, "tcp", "example.com:443")
+```
+
+See the [package documentation](https://pkg.go.dev/github.com/SukkaW/hikyaku/client) for UDP, logging and connection management.
+
 ## Benchmark
 
 - hikyaku v0.1.0, [TUIC](https://github.com/Itsusinn/tuic) v2.0.0-dev10, [satmux](https://github.com/Th0rgal/satmux) `2922ebb`, and a direct connection without a proxy.
