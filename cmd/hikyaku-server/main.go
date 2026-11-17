@@ -122,7 +122,7 @@ func serve(ln net.Listener, psk []byte, out *outbound) error {
 
 func serveCarrier(conn net.Conn, psk []byte, replay *proxy.ReplayFilter, out *outbound) {
 	defer conn.Close()
-	if err := proxy.TuneCarrier(conn); err != nil {
+	if err := tuneCarrier(conn); err != nil {
 		log.Printf("carrier %s: %v", conn.RemoteAddr(), err)
 	}
 	conn.SetDeadline(time.Now().Add(handshakeTimeout))

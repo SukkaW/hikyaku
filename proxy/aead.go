@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -197,15 +197,23 @@ func (c *Conn) readHello() (byte, error) {
 }
 
 func newAEAD(psk, salt []byte, info string) (cipher.AEAD, error) {
-	key, err := hkdf.Key(sha256.New, psk, salt, info, 32)
-	if err != nil {
-		return nil, err
-	}
-	block, err := aes.NewCipher(key)
+	block, err := aes.NewCipher(hkdfKey(psk, salt, info))
 	if err != nil {
 		return nil, err
 	}
 	return cipher.NewGCM(block)
+}
+
+// hkdfKey derives a 32-byte key with HKDF-SHA256 (RFC 5869). A 32-byte key is one
+// SHA-256 output, so the expand step takes a single block. crypto/hkdf would need
+// Go 1.24.
+func hkdfKey(secret, salt []byte, info string) []byte {
+	extract := hmac.New(sha256.New, salt)
+	extract.Write(secret)
+	expand := hmac.New(sha256.New, extract.Sum(nil))
+	expand.Write([]byte(info))
+	expand.Write([]byte{1})
+	return expand.Sum(nil)
 }
 
 // LastRead reports when the peer's most recent chunk arrived.

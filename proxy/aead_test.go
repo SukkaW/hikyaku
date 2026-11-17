@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net"
@@ -318,6 +319,26 @@ func TestReplayFilterGenerations(t *testing.T) {
 			return now
 		})
 	})
+}
+
+// The keys of PROTOCOL.md's test vectors (Sections 7.1 and 7.2).
+func TestKeyVectors(t *testing.T) {
+	unhex := func(s string) []byte {
+		b, err := hex.DecodeString(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	psk := []byte("hikyaku example psk")
+	clientSalt := unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+	serverSalt := unhex("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")
+	if got, want := hkdfKey(psk, clientSalt, "hikyaku c2s"), unhex("ea591a6949239333dda27365905f91f7413ee0f2c9aba94ac84827730a5dd484"); !bytes.Equal(got, want) {
+		t.Errorf("client_key %x, want %x", got, want)
+	}
+	if got, want := hkdfKey(psk, append(serverSalt, clientSalt...), "hikyaku s2c"), unhex("aa5af7fb82b681188da8de016a1d900651a73ac0f6aa1d3f6599940f2c6a2f87"); !bytes.Equal(got, want) {
+		t.Errorf("server_key %x, want %x", got, want)
+	}
 }
 
 func TestZeroRTT(t *testing.T) {

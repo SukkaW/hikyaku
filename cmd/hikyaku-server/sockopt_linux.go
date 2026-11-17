@@ -1,4 +1,4 @@
-package proxy
+package main
 
 import (
 	"errors"
@@ -8,9 +8,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// TuneCarrier limits unsent data in the kernel so smux keeps scheduling streams
+// tuneCarrier limits unsent data in the kernel so smux keeps scheduling streams
 // fairly, and asks for BBR; it reports which options the kernel refused.
-func TuneCarrier(conn net.Conn) error {
+func tuneCarrier(conn net.Conn) error {
 	tcp, ok := conn.(*net.TCPConn)
 	if !ok {
 		return nil
