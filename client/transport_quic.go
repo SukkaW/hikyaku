@@ -326,6 +326,7 @@ func (l *quicLink) lastData() time.Time            { return time.Unix(0, l.lastR
 func (l *quicLink) lastSent() time.Time            { return time.Unix(0, l.lastTx.Load()) }
 func (l *quicLink) receivingData() bool            { return false }
 func (l *quicLink) canPing() bool                  { return l.ackedFlag.Load() }
+func (l *quicLink) unreliablePing() bool           { return true }
 func (l *quicLink) warmPingInterval() time.Duration {
 	return quicWarmPing
 }

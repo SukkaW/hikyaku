@@ -19,9 +19,9 @@ const (
 	// QUIC flow-control windows derived from target BDP (8 MiB covers 500 Mbit/s at
 	// 50 ms even with delayed updates; 128 MiB connection limit stays non-binding so
 	// stalled streams cannot freeze a carrier).
-	quicInitialStreamWindow = 1 << 20
+	quicInitialStreamWindow = 4 << 20
 	quicMaxStreamWindow     = 8 << 20
-	quicInitialConnWindow   = 4 << 20
+	quicInitialConnWindow   = 8 << 20
 	quicMaxConnWindow       = 128 << 20
 
 	quicIdleTimeout      = 60 * time.Second

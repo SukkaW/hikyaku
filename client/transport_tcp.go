@@ -71,6 +71,7 @@ func (l *tcpLink) lastData() time.Time             { return l.conn.LastData() }
 func (l *tcpLink) lastSent() time.Time             { return l.conn.LastSent() }
 func (l *tcpLink) receivingData() bool             { return l.conn.ReceivingData() }
 func (l *tcpLink) canPing() bool                   { return true }
+func (l *tcpLink) unreliablePing() bool            { return false }
 func (l *tcpLink) warmPingInterval() time.Duration { return warmPing }
 
 func (l *tcpLink) sendPing(id uint32) error {

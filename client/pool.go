@@ -487,6 +487,17 @@ func (c *carrier) replyDeadline() time.Duration {
 	return min(max(c.srtt+4*c.rttvar, replyRoundTrips*c.srtt, minReplyDeadline), maxReplyDeadline)
 }
 
+// pingRetryAfter returns how long an unreliable DATAGRAM PING may go unanswered before a
+// confirmation PING is sent, preventing single-packet random loss from tripping replyDeadline.
+func (c *carrier) pingRetryAfter() time.Duration {
+	c.mu.Lock()
+	srtt := c.srtt
+	c.mu.Unlock()
+	if srtt == 0 {
+		return healthCheck
+	}
+	return min(max(srtt+srtt/2, healthCheck), c.replyDeadline()/2)
+}
 type verdict int
 
 const (
@@ -533,7 +544,9 @@ func (p *pool) watch(c *carrier) verdict {
 			// just short of the interval from pushing the ping to the next one, which would
 			// turn the 0.5 s warm ping into one a second.
 			interval := pingIntervalFor(c.warmPing(), now.Sub(c.lastData()), sinceStream, c.numStreams())
-			if now.Sub(lastPing) >= interval-healthCheck/2 {
+			retryAfter := c.pingRetryAfter()
+			retry := c.link.unreliablePing() && c.pongOverdue(retryAfter) && now.Sub(lastPing) >= retryAfter-healthCheck/2
+			if now.Sub(lastPing) >= interval-healthCheck/2 || retry {
 				lastPing = now
 				c.ping(now)
 			}

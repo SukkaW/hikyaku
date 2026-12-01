@@ -345,6 +345,7 @@ type bbr1Sender struct {
 		probeRTTRound    bool
 		hasNonAppLim     bool
 		cwndLimited      bool
+		pacingLimited    bool
 	}
 
 var _ congestion.CongestionControlEx = (*bbr1Sender)(nil)
@@ -434,9 +435,13 @@ func (b *bbr1Sender) TimeUntilSend() congestion.Time {
 	return b.pacer.TimeUntilSend()
 }
 
-func (b *bbr1Sender) HasPacingBudget(now congestion.Time) bool {
-	return b.pacer.Budget(now) >= b.maxDatagramSize
-}
+	func (b *bbr1Sender) HasPacingBudget(now congestion.Time) bool {
+		ok := b.pacer.Budget(now) >= b.maxDatagramSize
+		if !ok {
+			b.pacingLimited = true
+		}
+		return ok
+	}
 
 func (b *bbr1Sender) CanSend(bytesInFlight congestion.ByteCount) bool {
 	return bytesInFlight < b.GetCongestionWindow()
@@ -523,10 +528,16 @@ func (b *bbr1Sender) OnCongestionEventEx(
 		lost []congestion.LostPacketInfo,
 		_ bool,
 	) {
-		if !b.cwndLimited && priorInFlight+b.maxDatagramSize < b.GetCongestionWindow() {
+		pipeTarget := b.GetCongestionWindow()
+		if b.fullBWReached {
+			pipeTarget = min(pipeTarget, b.targetCwnd(1.0))
+		}
+		appLimitedNow := !b.cwndLimited && !b.pacingLimited && priorInFlight+2*b.maxDatagramSize < pipeTarget
+		if appLimitedNow {
 			b.sampler.onAppLimited()
 		}
 		b.cwndLimited = false
+		b.pacingLimited = false
 
 		var isRoundStart bool
 	if len(acked) > 0 {
@@ -539,10 +550,13 @@ func (b *bbr1Sender) OnCongestionEventEx(
 		b.updateRecovery(lastAcked, len(lost) > 0, isRoundStart)
 	}
 
-	ackedBefore := b.sampler.totalAcked
-	lostBefore := b.sampler.totalLost
-	sample := b.sampler.onAckEvent(eventTime, acked, lost, b.maxBW.get(), b.roundCount)
-	bytesAcked := b.sampler.totalAcked - ackedBefore
+		ackedBefore := b.sampler.totalAcked
+		lostBefore := b.sampler.totalLost
+		sample := b.sampler.onAckEvent(eventTime, acked, lost, b.maxBW.get(), b.roundCount)
+		if appLimitedNow {
+			sample.isAppLimited = true
+		}
+		bytesAcked := b.sampler.totalAcked - ackedBefore
 	bytesLost := b.sampler.totalLost - lostBefore
 
 	if sample.hasSendState && !sample.isAppLimited {
@@ -717,11 +731,10 @@ func (b *bbr1Sender) updatePacingRate(bytesLost congestion.ByteCount) {
 		b.pacingRate = target
 		return
 	}
-	if b.pacingRate == 0 {
-		b.pacingRate = float64(b.initialCwnd) / b.getMinRTT().Seconds()
-		return
-	}
-	if b.detectOvershoot && bytesLost > 0 {
+		if b.pacingRate == 0 {
+			b.pacingRate = b.highGain * float64(b.initialCwnd) / b.getMinRTT().Seconds()
+		}
+		if b.detectOvershoot && bytesLost > 0 {
 		b.overshootLost += bytesLost
 		if b.pacingRate > target && (b.hasNonAppLim || b.overshootLost > b.initialCwnd) {
 			floor := float64(b.initialCwnd) / b.getMinRTT().Seconds()

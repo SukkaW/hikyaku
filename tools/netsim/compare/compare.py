@@ -268,11 +268,14 @@ def satmux(run, cc):
     return lambda: spawn(run, client, "satmux-client", "client", {"SATMUX_PSK": psk}), "127.0.0.1:1081", cc[1]
 
 
-def tuic(run, cc):
+def tuic(run, cc, force_cc=None):
     uuid, password = "11111111-2222-3333-4444-555555555555", secrets.token_urlsafe(24)
-    if cc[0] not in TUIC_CONGESTION:
-        say(f"warning: TUIC has no {cc[0]}; using cubic")
-    congestion = TUIC_CONGESTION.get(cc[0], "cubic")
+    if force_cc:
+        congestion = force_cc
+    else:
+        if cc[0] not in TUIC_CONGESTION:
+            say(f"warning: TUIC has no {cc[0]}; using cubic")
+        congestion = TUIC_CONGESTION.get(cc[0], "cubic")
     server_toml, client_toml = run.path("tuic-server.toml"), run.path("tuic-client.toml")
     with open(server_toml, "w") as f:
         f.write(f'log_level = "info"\nserver = "{run.server}:7444"\n[users]\n"{uuid}" = "{password}"\n'
@@ -303,6 +306,7 @@ SYSTEMS = {
     "hikyaku-quic-reno": lambda r, c: hikyaku_quic(r, c, cc_algo="reno"),
     "satmux": satmux,
     "tuic": tuic,
+    "tuic-bbr": lambda r, c: tuic(r, c, force_cc="bbr"),
     "direct": direct,
 }
 

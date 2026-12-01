@@ -121,3 +121,30 @@ func TestBBR3RespondsToHighLoss(t *testing.T) {
 		t.Fatal("BBRv3 did not set inflight_hi/inflight_lo/bw_lo under 10% loss")
 	}
 }
+
+func TestBBRAppLimitedBurstsStayInStartup(t *testing.T) {
+	rtt := &fakeRTT{min: 600 * time.Millisecond, latest: 600 * time.Millisecond, smoothed: 600 * time.Millisecond}
+	var if1, if3 congestion.ByteCount
+	b1 := newBBR1Sender(rtt, 1280, func() congestion.ByteCount { return if1 }, bbr1Standard, 32)
+	b3 := newBBR3Sender(rtt, 1280, func() congestion.ByteCount { return if3 }, 32)
+
+	now := congestion.Now()
+	for i := congestion.PacketNumber(1); i <= 10; i++ {
+		// Simulate 10 separate tiny 1-packet HTTPS responses spaced 700 ms apart.
+		sendT := now.Add(time.Duration(i-1) * 700 * time.Millisecond)
+		ackT := sendT.Add(600 * time.Millisecond)
+		if1, if3 = 1280, 1280
+		b1.OnPacketSentEx(sendT, congestion.PacketNumberSpaceAppData, i, 1280, true, if1)
+		b3.OnPacketSentEx(sendT, congestion.PacketNumberSpaceAppData, i, 1280, true, if3)
+		if1, if3 = 0, 0
+		acked := []congestion.AckedPacketInfo{{PacketNumber: i, BytesAcked: 1280, SendTime: sendT}}
+		b1.OnCongestionEventEx(congestion.PacketNumberSpaceAppData, 1280, 0, ackT, acked, nil, false)
+		b3.OnCongestionEventEx(congestion.PacketNumberSpaceAppData, 1280, 0, ackT, acked, nil, false)
+	}
+	if b1.fullBWReached || b1.mode != bbr1ModeStartup {
+		t.Fatalf("BBRv1 exited Startup during tiny app-limited bursts (mode=%d, fullBW=%v)", b1.mode, b1.fullBWReached)
+	}
+	if b3.fullBWReached || b3.mode != bbr3ModeStartup {
+		t.Fatalf("BBRv3 exited Startup during tiny app-limited bursts (mode=%d, fullBW=%v)", b3.mode, b3.fullBWReached)
+	}
+}

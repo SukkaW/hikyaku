@@ -69,6 +69,7 @@ type bbr3Sender struct {
 	lastSentPacket  congestion.PacketNumber
 	currentRoundEnd congestion.PacketNumber
 	cwndLimited     bool
+	pacingLimited   bool
 
 	// Dual-timescale bandwidth & inflight model
 	bwHi       [2]float64 // 2-cycle max delivery rate filter
@@ -208,7 +209,13 @@ func (b *bbr3Sender) pacerRate() congestion.ByteCount {
 }
 
 func (b *bbr3Sender) TimeUntilSend() congestion.Time          { return b.pacer.TimeUntilSend() }
-func (b *bbr3Sender) HasPacingBudget(now congestion.Time) bool { return b.pacer.Budget(now) >= b.maxDatagramSize }
+func (b *bbr3Sender) HasPacingBudget(now congestion.Time) bool {
+	ok := b.pacer.Budget(now) >= b.maxDatagramSize
+	if !ok {
+		b.pacingLimited = true
+	}
+	return ok
+}
 func (b *bbr3Sender) CanSend(bytesInFlight congestion.ByteCount) bool {
 	return bytesInFlight < b.GetCongestionWindow()
 }
@@ -281,10 +288,16 @@ func (b *bbr3Sender) OnCongestionEventEx(
 	lost []congestion.LostPacketInfo,
 	_ bool,
 ) {
-	if !b.cwndLimited && priorInFlight+b.maxDatagramSize < b.GetCongestionWindow() {
+	pipeTarget := b.GetCongestionWindow()
+	if b.fullBWReached {
+		pipeTarget = min(pipeTarget, max(b.minCwnd, b.bdp(b.effectiveBW(), 1.0)))
+	}
+	appLimitedNow := !b.cwndLimited && !b.pacingLimited && priorInFlight+2*b.maxDatagramSize < pipeTarget
+	if appLimitedNow {
 		b.sampler.onAppLimited()
 	}
 	b.cwndLimited = false
+	b.pacingLimited = false
 
 	var isRoundStart bool
 	var lastAcked congestion.PacketNumber
@@ -300,6 +313,9 @@ func (b *bbr3Sender) OnCongestionEventEx(
 	ackedBefore := b.sampler.totalAcked
 	lostBefore := b.sampler.totalLost
 	sample := b.sampler.onAckEvent(eventTime, acked, lost, b.maxBW(), b.roundCount)
+	if appLimitedNow {
+		sample.isAppLimited = true
+	}
 	bytesAcked := b.sampler.totalAcked - ackedBefore
 	bytesLost := b.sampler.totalLost - lostBefore
 

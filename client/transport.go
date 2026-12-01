@@ -23,6 +23,7 @@ type carrierLink interface {
 	lastSent() time.Time
 	receivingData() bool
 	canPing() bool
+	unreliablePing() bool
 	sendPing(id uint32) error
 	warmPingInterval() time.Duration
 	newUDPAssoc(stream *carrierStream) (udpAssoc, error)
