@@ -238,23 +238,14 @@ def hikyaku(run, cc):
     return lambda: spawn(run, client, "hikyaku-client", "client"), "127.0.0.1:1080", cc[0]
 
 
-def hikyaku_quic(run, _cc, cc_algo=None, iw=None, carriers=None):
+def hikyaku_quic(run, _cc):
     psk = secrets.token_urlsafe(24)
-    algo = cc_algo or opts.quic_cc
-    init_cwnd = iw if iw is not None else opts.quic_iw
-    n_carriers = carriers if carriers is not None else opts.quic_carriers
-    env = {}
-    if algo:
-        env["HIKYAKU_QUIC_CC"] = algo
-    if init_cwnd:
-        env["HIKYAKU_QUIC_IW"] = str(init_cwnd)
     spawn(run, [os.path.join(opts.hikyaku, "hikyaku-server"), "-listen", f"{run.server}:8445", "-psk", psk],
-          "hikyaku-server", "server", env)
+          "hikyaku-server", "server")
     wait_listening(run, "udp", 8445)
     client = [os.path.join(opts.hikyaku, "hikyaku-client"), "-listen", "127.0.0.1:1080", "-server",
-              f"{run.server}:8445", "-psk", psk, "-transport", "quic", "-carriers", str(n_carriers)]
-    label = f"quic:{algo or 'bbr1'}" + (f":iw{init_cwnd}" if init_cwnd else "") + f":c{n_carriers}"
-    return lambda: spawn(run, client, "hikyaku-client", "client", env), "127.0.0.1:1080", label
+              f"{run.server}:8445", "-psk", psk, "-transport", "quic", "-carriers", "4"]
+    return lambda: spawn(run, client, "hikyaku-client", "client"), "127.0.0.1:1080", "bbr"
 
 
 def satmux(run, cc):
@@ -268,14 +259,11 @@ def satmux(run, cc):
     return lambda: spawn(run, client, "satmux-client", "client", {"SATMUX_PSK": psk}), "127.0.0.1:1081", cc[1]
 
 
-def tuic(run, cc, force_cc=None):
+def tuic(run, cc):
     uuid, password = "11111111-2222-3333-4444-555555555555", secrets.token_urlsafe(24)
-    if force_cc:
-        congestion = force_cc
-    else:
-        if cc[0] not in TUIC_CONGESTION:
-            say(f"warning: TUIC has no {cc[0]}; using cubic")
-        congestion = TUIC_CONGESTION.get(cc[0], "cubic")
+    if cc[0] not in TUIC_CONGESTION:
+        say(f"warning: TUIC has no {cc[0]}; using cubic")
+    congestion = TUIC_CONGESTION.get(cc[0], "cubic")
     server_toml, client_toml = run.path("tuic-server.toml"), run.path("tuic-client.toml")
     with open(server_toml, "w") as f:
         f.write(f'log_level = "info"\nserver = "{run.server}:7444"\n[users]\n"{uuid}" = "{password}"\n'
@@ -297,18 +285,7 @@ def direct(run, cc):
     return lambda: None, None, cc[1]
 
 
-SYSTEMS = {
-    "hikyaku": hikyaku,
-    "hikyaku-quic": hikyaku_quic,
-    "hikyaku-quic-bbr1": lambda r, c: hikyaku_quic(r, c, cc_algo="bbr1"),
-    "hikyaku-quic-bbr1c": lambda r, c: hikyaku_quic(r, c, cc_algo="bbr1-conservative"),
-    "hikyaku-quic-bbr3": lambda r, c: hikyaku_quic(r, c, cc_algo="bbr3"),
-    "hikyaku-quic-reno": lambda r, c: hikyaku_quic(r, c, cc_algo="reno"),
-    "satmux": satmux,
-    "tuic": tuic,
-    "tuic-bbr": lambda r, c: tuic(r, c, force_cc="bbr"),
-    "direct": direct,
-}
+SYSTEMS = {"hikyaku": hikyaku, "hikyaku-quic": hikyaku_quic, "satmux": satmux, "tuic": tuic, "direct": direct}
 
 
 def measure(run, start_client, socks, size):
@@ -468,10 +445,7 @@ def main():
     ap.add_argument("--certs", default="/tmp/netsim-certs")
     ap.add_argument("--out", default="/tmp/netsim-out")
     ap.add_argument("--profiles", default=",".join(PROFILES))
-    ap.add_argument("--systems", default="hikyaku,hikyaku-quic,satmux,tuic,direct")
-    ap.add_argument("--quic-cc", default="", help="HIKYAKU_QUIC_CC override for hikyaku-quic")
-    ap.add_argument("--quic-iw", type=int, default=0, help="HIKYAKU_QUIC_IW override for hikyaku-quic")
-    ap.add_argument("--quic-carriers", type=int, default=4, help="carrier count for hikyaku-quic")
+    ap.add_argument("--systems", default=",".join(SYSTEMS))
     ap.add_argument("--sequential", action="store_true", help="run one system and profile at a time")
     ap.add_argument("--quick", action="store_true", help="fewer samples, about 15 s per GEO run, for prototyping")
     ap.add_argument("--server-sysctl", action="append", default=[], metavar="KEY=VALUE",

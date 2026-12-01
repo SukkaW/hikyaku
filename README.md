@@ -46,7 +46,7 @@ go install github.com/SukkaW/hikyaku/cmd/hikyaku-client@latest
 
 **Server**
 
-Run the server on a host the client can reach over TCP. Any string works as the pre-shared key.
+Run the server on a host the client can reach over TCP or UDP. The server listens on both TCP and UDP on the same `-listen` port. Any string works as the pre-shared key.
 
 ```sh
 # minimal server example
@@ -57,11 +57,11 @@ hikyaku-server -listen ':8444' -psk 'your-psk' -dns 'https://1.1.1.1/dns-query' 
 
 | Flag      | Default             | Description                                                                                                                                                                                          |
 | --------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `-listen` | `:8444`             | Address to listen on for clients                                                                                                                                                                     |
+| `-listen` | `:8444`             | Address to listen on for TCP and UDP clients                                                                                                                                                         |
 | `-psk`    | (required)          | Pre-shared key; the client must use the same one                                                                                                                                                     |
 | `-dns`    | the system resolver | DNS server for destinations; repeat it to use several. An IP, or a `udp://`, `tcp://`, `tls://`, `https://`, `quic://`, `h3://` or `sdns://` address. The server's hosts file is still checked first |
 
-On Linux, the server uses BBR congestion control when the kernel has BBR and either the server runs as root, or `bbr` is the system default or listed in `net.ipv4.tcp_allowed_congestion_control`. Otherwise it logs a warning for each client connection and uses the system default.
+On Linux, TCP connections use kernel BBR when the kernel has BBR and either the server runs as root, or `bbr` is the system default or listed in `net.ipv4.tcp_allowed_congestion_control`; otherwise the server logs a warning per connection and uses the system default. For QUIC clients, raising `net.core.rmem_max` and `net.core.wmem_max` to at least `7340032` (7 MiB) avoids socket buffer clamping (the server logs a startup warning if clamped).
 
 **Client**
 
@@ -70,6 +70,8 @@ The client exposes a local SOCKS5 proxy, supporting both TCP (`CONNECT`) and UDP
 ```sh
 # minimal client example
 hikyaku-client -server 203.0.113.10:8444 -psk 'your-psk'
+# QUIC transport example
+hikyaku-client -server 203.0.113.10:8444 -psk 'your-psk' -transport quic
 # full client example with custom listen port
 hikyaku-client -listen 127.0.0.1:11080 -server 203.0.113.10:8444 -psk 'your-psk' -carriers 8
 
@@ -77,12 +79,13 @@ hikyaku-client -listen 127.0.0.1:11080 -server 203.0.113.10:8444 -psk 'your-psk'
 curl --socks5-hostname 127.0.0.1:1080 https://example.com
 ```
 
-| Flag        | Default          | Description                                                     |
-| ----------- | ---------------- | --------------------------------------------------------------- |
-| `-listen`   | `127.0.0.1:1080` | SOCKS5 listen address                                           |
-| `-server`   | (required)       | Server address, `host:port`                                     |
-| `-psk`      | (required)       | Pre-shared key, the same as the server's                        |
-| `-carriers` | `4`              | Maximum number of active connections to the server (at least 1) |
+| Flag         | Default          | Description                                                     |
+| ------------ | ---------------- | --------------------------------------------------------------- |
+| `-listen`    | `127.0.0.1:1080` | SOCKS5 listen address                                           |
+| `-server`    | (required)       | Server address, `host:port`                                     |
+| `-psk`       | (required)       | Pre-shared key, the same as the server's                        |
+| `-transport` | `tcp`            | Carrier transport: `tcp` or `quic`                              |
+| `-carriers`  | `4`              | Maximum number of active connections to the server (at least 1) |
 
 **Surge for Mac**
 
@@ -100,7 +103,7 @@ hikyaku = external, exec = "/opt/homebrew/bin/hikyaku-client", args = "-listen",
 
 **Go library**
 
-The client is also a Go package for programs that dial through hikyaku themselves. It requires Go 1.22 or later.
+The client is also a Go package for programs that dial through hikyaku themselves. It requires Go 1.26 or later.
 
 ```sh
 go get github.com/SukkaW/hikyaku/client
@@ -108,9 +111,10 @@ go get github.com/SukkaW/hikyaku/client
 
 ```go
 c, err := client.New(client.Config{
-	Server: "203.0.113.10",
-	Port:   8444,
-	PSK:    "your-psk",
+	Server:    "203.0.113.10",
+	Port:      8444,
+	PSK:       "your-psk",
+	Transport: "quic", // optional; defaults to "tcp"
 })
 if err != nil {
 	return err

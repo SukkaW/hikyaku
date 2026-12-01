@@ -282,16 +282,16 @@ func (p *pool) dial() (*carrier, error) {
 	return p.dialTCP()
 }
 
-func (c *carrier) acked() bool                    { return c.link.acked() }
-func (c *carrier) close() error                   { return c.link.close() }
-func (c *carrier) closeChan() <-chan struct{}     { return c.link.closeChan() }
-func (c *carrier) isClosed() bool                 { return c.link.isClosed() }
-func (c *carrier) readErr() error                 { return c.link.readErr() }
-func (c *carrier) numStreams() int                { return c.link.numStreams() }
-func (c *carrier) lastData() time.Time            { return c.link.lastData() }
-func (c *carrier) lastSent() time.Time            { return c.link.lastSent() }
-func (c *carrier) receivingData() bool            { return c.link.receivingData() }
-func (c *carrier) warmPing() time.Duration        { return c.link.warmPingInterval() }
+func (c *carrier) acked() bool                { return c.link.acked() }
+func (c *carrier) close() error               { return c.link.close() }
+func (c *carrier) closeChan() <-chan struct{} { return c.link.closeChan() }
+func (c *carrier) isClosed() bool             { return c.link.isClosed() }
+func (c *carrier) readErr() error             { return c.link.readErr() }
+func (c *carrier) numStreams() int            { return c.link.numStreams() }
+func (c *carrier) lastData() time.Time        { return c.link.lastData() }
+func (c *carrier) lastSent() time.Time        { return c.link.lastSent() }
+func (c *carrier) receivingData() bool        { return c.link.receivingData() }
+func (c *carrier) warmPing() time.Duration    { return c.link.warmPingInterval() }
 
 func (c *carrier) lifetime() time.Duration {
 	return time.Since(c.ready).Round(time.Second)
@@ -498,6 +498,7 @@ func (c *carrier) pingRetryAfter() time.Duration {
 	}
 	return min(max(srtt+srtt/2, healthCheck), c.replyDeadline()/2)
 }
+
 type verdict int
 
 const (
@@ -1017,10 +1018,10 @@ func (s *carrierStream) Close() error {
 	return s.raw.Close()
 }
 
-func (s *carrierStream) CloseWrite() error               { return s.raw.CloseWrite() }
-func (s *carrierStream) LocalAddr() net.Addr             { return s.raw.LocalAddr() }
-func (s *carrierStream) RemoteAddr() net.Addr            { return s.raw.RemoteAddr() }
-func (s *carrierStream) SetDeadline(t time.Time) error   { return s.raw.SetDeadline(t) }
+func (s *carrierStream) CloseWrite() error             { return s.raw.CloseWrite() }
+func (s *carrierStream) LocalAddr() net.Addr           { return s.raw.LocalAddr() }
+func (s *carrierStream) RemoteAddr() net.Addr          { return s.raw.RemoteAddr() }
+func (s *carrierStream) SetDeadline(t time.Time) error { return s.raw.SetDeadline(t) }
 func (s *carrierStream) SetReadDeadline(t time.Time) error {
 	return s.raw.SetReadDeadline(t)
 }

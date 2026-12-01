@@ -412,10 +412,10 @@ type udpPacket struct {
 }
 
 // quicPacketConn implements hybrid UDP over QUIC (Decision 4A):
-// - Lifecycle & ACK/RESULT travel on a 0x11 bidirectional stream.
-// - Before RESULT OK arrives, outbound packets ride on the stream right behind 0x11 (zero extra RTT).
-// - After RESULT OK, normal packets travel as unreliable QUIC DATAGRAMs tagged with streamID,
-//   falling back to the stream only when SendDatagram returns *quic.DatagramTooLargeError.
+//   - Lifecycle & ACK/RESULT travel on a 0x11 bidirectional stream.
+//   - Before RESULT OK arrives, outbound packets ride on the stream right behind 0x11 (zero extra RTT).
+//   - After RESULT OK, normal packets travel as unreliable QUIC DATAGRAMs tagged with streamID,
+//     falling back to the stream only when SendDatagram returns *quic.DatagramTooLargeError.
 type quicPacketConn struct {
 	link     *quicLink
 	stream   *carrierStream

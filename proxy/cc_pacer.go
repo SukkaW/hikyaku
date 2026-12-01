@@ -49,12 +49,12 @@ func (p *ratePacer) capacity(rate congestion.ByteCount) congestion.ByteCount {
 	bytesIn := func(d time.Duration) congestion.ByteCount {
 		ns := uint64(d)
 		bw := uint64(rate)
-			if ns > math.MaxUint64/bw {
-				return pacerMaxBurstCap * mtu
-			}
-			return congestion.ByteCount(bw * ns / 1_000_000_000)
+		if ns > math.MaxUint64/bw {
+			return pacerMaxBurstCap * mtu
 		}
-		target := bytesIn(pacerTargetBurstDelay)
+		return congestion.ByteCount(bw * ns / 1_000_000_000)
+	}
+	target := bytesIn(pacerTargetBurstDelay)
 	maxCap := max(bytesIn(pacerMaxBurstDelay), mtu)
 	clamped := min(max(target, pacerMaxBurstPackets*mtu), pacerMaxBurstCap*mtu)
 	return min(maxCap, clamped)
@@ -76,21 +76,21 @@ func (p *ratePacer) refill(now congestion.Time, rate congestion.ByteCount) conge
 	var earned congestion.ByteCount
 	ns := uint64(delta)
 	bw := uint64(rate)
-		if ns > math.MaxUint64/bw {
-			earned = capBytes
+	if ns > math.MaxUint64/bw {
+		earned = capBytes
+	} else {
+		earned = congestion.ByteCount(bw * ns / 1_000_000_000)
+	}
+	if earned > 0 {
+		p.tokens = min(capBytes, p.tokens+earned)
+		// Advance by the exact time spent earning whole bytes so sub-byte remainders carry over.
+		if p.tokens >= capBytes {
+			p.lastRefill = now
 		} else {
-			earned = congestion.ByteCount(bw * ns / 1_000_000_000)
-		}
-		if earned > 0 {
-			p.tokens = min(capBytes, p.tokens+earned)
-			// Advance by the exact time spent earning whole bytes so sub-byte remainders carry over.
-			if p.tokens >= capBytes {
+			consumed := time.Duration(uint64(earned) * 1_000_000_000 / bw)
+			if consumed <= 0 {
 				p.lastRefill = now
 			} else {
-				consumed := time.Duration(uint64(earned) * 1_000_000_000 / bw)
-				if consumed <= 0 {
-					p.lastRefill = now
-				} else {
 				p.lastRefill = p.lastRefill.Add(consumed)
 			}
 		}
@@ -121,16 +121,16 @@ func (p *ratePacer) TimeUntilSend() congestion.Time {
 	if p.lastRefill.IsZero() || p.tokens >= target {
 		return 0
 	}
-		deficit := uint64(target - p.tokens)
-		bw := uint64(rate)
-		var ns uint64
-		if deficit > math.MaxUint64/1_000_000_000 {
-			ns = uint64(pacerMaxBurstDelay)
-		} else {
-			ns = (deficit*1_000_000_000 + bw - 1) / bw
-		}
-		return p.lastRefill.Add(max(congestion.MinPacingDelay, time.Duration(ns)))
+	deficit := uint64(target - p.tokens)
+	bw := uint64(rate)
+	var ns uint64
+	if deficit > math.MaxUint64/1_000_000_000 {
+		ns = uint64(pacerMaxBurstDelay)
+	} else {
+		ns = (deficit*1_000_000_000 + bw - 1) / bw
 	}
+	return p.lastRefill.Add(max(congestion.MinPacingDelay, time.Duration(ns)))
+}
 
 func (p *ratePacer) SetMaxDatagramSize(s congestion.ByteCount) {
 	p.maxDatagramSize = s

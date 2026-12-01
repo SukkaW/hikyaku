@@ -8,11 +8,11 @@ Every format before the first release is version `0`; version numbers increase f
 
 ## Abstract
 
-This document specifies the Hikyaku protocol, which carries many TCP connections and UDP associations between a client and a server over a small number of long-lived TCP connections. All traffic is encrypted and authenticated with a key derived from a pre-shared key. A client may send its first requests together with its handshake, so a request costs no extra round trip on a new connection. An implementation that follows this document produces the same bytes as any other, given the same keys and random values, and interoperates with any other conforming client or server.
+This document specifies the Hikyaku protocol, which carries many TCP connections and UDP associations between a client and a server over a small number of long-lived TCP or QUIC connections. All traffic is encrypted and authenticated from a pre-shared key. A client may send its first requests together with its handshake, so a request costs no extra round trip on a new connection. An implementation that follows this document produces the same bytes as any other, given the same keys and random values, and interoperates with any other conforming client or server.
 
 ## 1. Overview
 
-A client opens one or more TCP connections to a server, called carriers. Each carrier starts with a handshake that proves both sides hold the same pre-shared key, then carries encrypted chunks in both directions. A chunk is either a data chunk or a control chunk.
+A client opens one or more connections to a server, called carriers. Sections 2 through 4 specify TCP carriers; Section 8 specifies QUIC carriers. Both carrier transports share the stream request, reply, and relay protocol in Section 5. On a TCP carrier, each connection starts with a handshake that proves both sides hold the same pre-shared key, then carries encrypted chunks in both directions. A chunk is either a data chunk or a control chunk.
 
 Data chunks carry a byte stream of multiplexing frames (Section 4), which split the carrier into independent bidirectional streams. Each stream carries one TCP connection or one UDP association: the client opens it, sends a request naming the destination (Section 5), and the server answers, then relays.
 
@@ -41,7 +41,7 @@ All integers are unsigned and big-endian unless noted otherwise; the multiplexin
 
 - Client: the side that opens carriers and streams.
 - Server: the side that accepts carriers and relays streams to their destinations.
-- Carrier: one TCP connection between a client and a server.
+- Carrier: one TCP or QUIC connection between a client and a server.
 - Chunk: one encrypted unit on a carrier (Section 3.1).
 - Stream: one bidirectional channel within a carrier (Section 4).
 - App connection: the TCP connection or UDP association at the client that a stream carries.
@@ -438,4 +438,134 @@ First flight, `server_salt || acknowledgement chunk || ACK chunk || RESULT chunk
 
 ```
 202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f60cd0b8330d8e0ac38995ad69e7d2fb17a75564395a818937bb53be5a2001e77a9b2edff35e6a7fd510a3444e0668b54235e7dfda67c08521ed52ccba47fe481495140a7be67433f1a9da664f4d9ddee82fbd141c69c31eeb85aa919af4764f89f76401c92c036734bfe7f8a04ded8bf93d2704bf730cd6c42f6b5
+```
+
+## 8. QUIC Transport Binding
+
+A QUIC carrier replaces Sections 2, 3, and 4 with QUIC version 1 ([RFC 9000](https://www.rfc-editor.org/rfc/rfc9000)) and QUIC DATAGRAM frames ([RFC 9221](https://www.rfc-editor.org/rfc/rfc9221)). Encryption, stream multiplexing, stream flow control, and stream resets are provided directly by QUIC rather than by chunks (Section 3.1) or smux (Section 4). A server MAY listen for TCP and QUIC carriers on the same port number.
+
+```
++------------------------------------------------------------------+
+| QUIC v1 connection (carrier), TLS 1.3 mTLS, ALPN "hikyaku-0"     |
+|   +-------------------------------+  +-------------------------+ |
+|   | client bidi streams (0,4,...) |  | QUIC DATAGRAM frames:   | |
+|   |  CONNECT / UDP (Section 5)    |  |  PING, PONG,            | |
+|   |  ACK, RESULT, payload /       |  |  hybrid UDP packets     | |
+|   |  oversized UDP fallback       |  +-------------------------+ |
+|   +-------------------------------+  +-------------------------+ |
+|                                      | server uni stream:      | |
+|                                      |  GOAWAY                 | |
+|                                      +-------------------------+ |
++------------------------------------------------------------------+
+```
+
+### 8.1. Transport Parameters and ALPN
+
+Both peers MUST speak QUIC version 1 (`0x00000001`), TLS 1.3 (`0x0304`), and negotiate the ALPN token `hikyaku-0` (ASCII `68696b79616b752d30`). Both peers MUST advertise RFC 9221 `max_datagram_frame_size > 0`.
+
+The server MUST set `initial_max_streams_uni = 0` so clients cannot open unidirectional streams. The client MUST permit at least one server-initiated unidirectional stream (`initial_max_streams_uni >= 1`) to receive `GOAWAY`.
+
+### 8.2. Authentication
+
+QUIC carriers authenticate mutually from the PSK (Section 2.1) using Ed25519 ([RFC 8032](https://www.rfc-editor.org/rfc/rfc8032)) keypairs derived in memory with HKDF-SHA256 ([RFC 5869](https://www.rfc-editor.org/rfc/rfc5869)):
+
+```
+server_seed := HKDF-SHA256(IKM: psk, salt: "hikyaku quic v0", info: "hikyaku quic server key", L: 32)
+client_seed := HKDF-SHA256(IKM: psk, salt: "hikyaku quic v0", info: "hikyaku quic client key", L: 32)
+```
+
+`salt` and `info` are the ASCII bytes of those strings without terminators. Each 32-byte seed defines an Ed25519 private key and its corresponding 32-byte public key (`server_pubkey`, `client_pubkey`).
+
+Each side presents a self-signed X.509v3 leaf certificate containing its derived Ed25519 public key and signed by its derived Ed25519 private key, with `Subject CN=hikyaku`, `KeyUsage = digitalSignature`, and validity spanning `2000-01-01T00:00:00Z` to `2100-01-01T00:00:00Z` so clock skew does not affect validation or resumption. The server MUST require a client certificate (`CertificateRequest`). The client SHOULD send SNI `hikyaku`.
+
+During handshake verification, both sides MUST require exactly one peer certificate, extract its SubjectPublicKeyInfo Ed25519 public key, and verify constant-time equality with the expected peer public key derived from the PSK (`client_pubkey` on the server, `server_pubkey` on the client). CA chain and hostname checks are omitted; any valid self-signed X.509 certificate carrying the expected Ed25519 public key MUST be accepted.
+
+### 8.3. 0-RTT Resumption
+
+A server SHOULD issue TLS 1.3 session tickets and accept QUIC 0-RTT early data. A client MAY attempt 0-RTT resumption on subsequent carriers using a cached ticket, and SHOULD use each TLS 1.3 ticket at most once ([RFC 8446](https://www.rfc-editor.org/rfc/rfc8446) Appendix C.4).
+
+A client MUST NOT transmit non-idempotent traffic before 1-RTT handshake completion: only TCP streams whose first application bytes start with a TLS record header (`0x16 0x03`) MAY be written in 0-RTT, and the client MUST buffer and replay them over 1-RTT if the server rejects 0-RTT. Non-TLS TCP streams and UDP associations MUST wait until the 1-RTT handshake completes before sending bytes.
+
+### 8.4. Streams
+
+Only the client opens bidirectional QUIC streams (`stream_id % 4 == 0`). Each bidirectional stream carries Section 5 (`0x10 CONNECT` or `0x11 UDP`, followed by the server's `0x20 ACK` and `0x21 RESULT`, then relayed data) directly on the QUIC stream byte sequence without chunks or smux frames.
+
+- Clean half-close sends QUIC `FIN` on the stream's send side, keeping the receive side open.
+- Error abort (replacing Section 3.4.3 `RESET`) sends QUIC `RESET_STREAM` and `STOP_SENDING` with application error code `0x01` (`ResetAborted`). Receiving a peer `RESET_STREAM` or `STOP_SENDING` with code `0x01` MUST abort the relayed connection rather than half-closing it.
+
+### 8.5. Control Messages
+
+`PING` and `PONG` are sent as QUIC `DATAGRAM` frames:
+
+```
+PING (client -> server):
++------+--------+
+| 0x01 | ID     |
++------+--------+
+| u8   | u32be  |
++------+--------+
+
+PONG (server -> client):
++------+--------+
+| 0x02 | ID     |
++------+--------+
+| u8   | u32be  |
++------+--------+
+```
+
+The server MUST answer each `PING` datagram with a `PONG` datagram echoing `ID`. Because QUIC `DATAGRAM` frames are unreliable, a client SHOULD resend a confirmation `PING` if an unanswered `PING` exceeds half its reply deadline.
+
+`GOAWAY` is sent on a server-initiated unidirectional QUIC stream (`stream_id % 4 == 3`) followed by `FIN`:
+
+```
+GOAWAY (server -> client, unidirectional stream):
++------+------+--------+----------+
+| 0x03 | CODE | LENGTH | REASON   |
++------+------+--------+----------+
+| u8   | u8   | u8     | LENGTH   |
++------+------+--------+----------+
+```
+
+`CODE`, `LENGTH`, and `REASON` follow Section 3.4.2. A client MUST NOT open new streams on a carrier after receiving `GOAWAY` on it.
+
+### 8.6. Hybrid UDP Relay
+
+A client opens a UDP association by opening a bidirectional QUIC stream (`STREAM_ID`) and writing `0x11` (Section 5.1). The server opens one UDP socket, registers `STREAM_ID`, and replies `0x20` (`ACK`) followed by `0x21 0x00 0x00` (`RESULT 0`, or code `6` on error).
+
+Normal UDP packets in either direction are sent as single QUIC `DATAGRAM` frames tagged with the association's QUIC `STREAM_ID` encoded as a QUIC variable-length integer ([RFC 9000](https://www.rfc-editor.org/rfc/rfc9000) Section 16):
+
+```
++------+-----------+----------+----------+
+| 0x11 | STREAM_ID | ADDR     | PAYLOAD  |
++------+-----------+----------+----------+
+| u8   | varint    | variable | variable |
++------+-----------+----------+----------+
+```
+
+`ADDR` follows Section 5.1 (destination from the client, source IP from the server).
+
+If a packet exceeds the peer's maximum `DATAGRAM` payload size, the sender MUST fall back to writing it on the association's `0x11` bidirectional stream using Section 5.5 framing (`[u16be LENGTH][ADDR][PAYLOAD]`). A client MAY also send packets on the `0x11` stream before `RESULT 0` arrives so the first packet incurs no extra round trip and cannot overtake stream registration. Both sides MUST accept packets arriving on either the `DATAGRAM` channel or the `0x11` stream for the lifetime of the association. Closing the `0x11` stream ends the association and closes the server's UDP socket.
+
+### 8.7. Carrier Lifetime
+
+Both peers advertise a 60-second QUIC idle timeout (`max_idle_timeout = 60000 ms`). A client keeping an idle carrier open MUST send traffic (such as a `PING` datagram) more often than every 60 seconds. Closing a carrier aborts all streams still open on it.
+
+### 8.8. QUIC Test Vectors
+
+Using the same PSK as Section 7 (`hikyaku example psk`, `68696b79616b75206578616d706c652070736b`), all values hexadecimal:
+
+```
+server_seed    ab564368ff055bf94244aa0b993794ee411ee2bfc3e46d99d917657e3f4a9550
+server_pubkey  a2f95fe5bfe8dd51b6e4d922e7bf8381ad62f29f11f63965241bacab3846a177
+client_seed    8a129572be030177405346820a3a8f0ba28c446b445edeae540646c70481a3d6
+client_pubkey  57787b9e215c14bf74008a75e19c1296020092ccd3e827510d902a464cf48c04
+```
+
+Control and hybrid UDP frames (`PING` / `PONG` for `id = 42`; `GOAWAY` with `code = 1` and reason `"server shutting down"`; hybrid UDP `DATAGRAM` for `STREAM_ID = 4`, destination `192.0.2.1:53`, payload `"hi"`):
+
+```
+PING datagram     010000002a
+PONG datagram     020000002a
+GOAWAY uni-stream 030114736572766572207368757474696e6720646f776e
+UDP datagram      110401c000020100356869
 ```
