@@ -40,7 +40,13 @@ func Relay(local, stream net.Conn) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if err := copyDRS(stream, local); err != nil {
+		var err error
+		if nd, ok := stream.(interface{ NoDRS() bool }); ok && nd.NoDRS() {
+			_, err = io.Copy(stream, local)
+		} else {
+			err = copyDRS(stream, local)
+		}
+		if err != nil {
 			end(err)
 		} else {
 			closeWrite(stream)
