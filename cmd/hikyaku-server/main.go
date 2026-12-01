@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/SukkaW/hikyaku/proxy"
+	"github.com/SukkaW/quic-go"
 	"github.com/xtaci/smux"
 )
 
@@ -29,9 +30,13 @@ const (
 // live tracks open carriers, so a server that is shutting down can tell each client.
 var live = struct {
 	sync.Mutex
-	carriers  map[*proxy.Conn]*smux.Session
-	goingAway bool
-}{carriers: make(map[*proxy.Conn]*smux.Session)}
+	carriers     map[*proxy.Conn]*smux.Session
+	quicCarriers map[*quic.Conn]*atomic.Int32
+	goingAway    bool
+}{
+	carriers:     make(map[*proxy.Conn]*smux.Session),
+	quicCarriers: make(map[*quic.Conn]*atomic.Int32),
+}
 
 var goAwayBody = func() []byte {
 	const reason = "server shutting down"
@@ -64,14 +69,42 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	udpAddr, err := net.ResolveUDPAddr("udp", ln.Addr().String())
+	if err != nil {
+		log.Fatal(err)
+	}
+	udpConn, err := net.ListenUDP("udp", udpAddr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := tuneUDPSocket(udpConn); err != nil {
+		log.Printf("udp socket buffer: %v", err)
+	}
+	quicTLS, err := proxy.QUICServerTLSConfig([]byte(*psk))
+	if err != nil {
+		log.Fatal(err)
+	}
+	quicTr := &quic.Transport{Conn: udpConn}
+	quicLn, err := quicTr.ListenEarly(quicTLS, proxy.QUICConfig(true, proxy.QUICCongestionFactory()))
+	if err != nil {
+		log.Fatal(err)
+	}
 	log.Printf("listening on %s", ln.Addr())
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		<-signals
 		ln.Close()
+		quicLn.Close()
 		goAway()
+		quicTr.Close()
+		udpConn.Close()
 		os.Exit(0)
+	}()
+	go func() {
+		if err := serveQUIC(quicLn, out); err != nil && !errors.Is(err, quic.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+			log.Printf("quic serve: %v", err)
+		}
 	}()
 	if err := serve(ln, []byte(*psk), out); !errors.Is(err, net.ErrClosed) {
 		log.Fatal(err)
@@ -89,7 +122,10 @@ func goAway() {
 		// A carrier whose writes are stuck must not hold up the others.
 		go c.WriteControl(proxy.CtrlGoAway, goAwayBody)
 	}
-	told := len(live.carriers)
+	for qc := range live.quicCarriers {
+		go sendQUICGoAway(qc)
+	}
+	told := len(live.carriers) + len(live.quicCarriers)
 	live.Unlock()
 	log.Printf("shutting down: told %d carriers to go away", told)
 	deadline := time.Now().Add(shutdownGrace)
@@ -99,6 +135,9 @@ func goAway() {
 		streams := 0
 		for _, session := range live.carriers {
 			streams += session.NumStreams()
+		}
+		for _, active := range live.quicCarriers {
+			streams += int(active.Load())
 		}
 		live.Unlock()
 		if streams == 0 {

@@ -30,14 +30,19 @@ type Config struct {
 	Server string
 	Port   uint16
 	PSK    string
+	// Transport selects the carrier transport: "tcp" (default when empty) or "quic".
+	Transport string
 	// MaxCarriers caps the connections to the server; 0 means 4.
 	MaxCarriers int
 	// IdleTimeout closes a connection to the server that has carried no stream for
 	// this long. 0 keeps idle connections open, each pinged every 15 seconds.
 	IdleTimeout time.Duration
-	// Dialer opens each connection to the server, with network "tcp" and address
+	// Dialer opens each TCP connection to the server, with network "tcp" and address
 	// Server:Port. nil uses a net.Dialer.
 	Dialer func(ctx context.Context, network, address string) (net.Conn, error)
+	// PacketDialer opens the local UDP socket for each QUIC carrier, with network
+	// "udp4" or "udp6" and an empty address. nil uses net.ListenUDP.
+	PacketDialer func(ctx context.Context, network, address string) (net.PacketConn, error)
 	// Logf receives the client's events. nil discards them.
 	Logf func(level Level, format string, args ...any)
 }
@@ -62,10 +67,23 @@ func New(cfg Config) (*Client, error) {
 		return nil, errors.New("client: PSK is required")
 	case cfg.MaxCarriers < 0:
 		return nil, errors.New("client: MaxCarriers must not be negative")
+	case cfg.Transport != "" && cfg.Transport != "tcp" && cfg.Transport != "quic":
+		return nil, errors.New("client: unsupported Transport " + strconv.Quote(cfg.Transport))
 	}
 	p := newPool(net.JoinHostPort(cfg.Server, strconv.Itoa(int(cfg.Port))), []byte(cfg.PSK), cmp.Or(cfg.MaxCarriers, 4))
+	p.transport = cmp.Or(cfg.Transport, "tcp")
+	if p.transport == "quic" {
+		qs, err := newQUICState([]byte(cfg.PSK))
+		if err != nil {
+			return nil, err
+		}
+		p.quic = qs
+	}
 	if cfg.Dialer != nil {
 		p.dialer = cfg.Dialer
+	}
+	if cfg.PacketDialer != nil {
+		p.packetDialer = cfg.PacketDialer
 	}
 	if cfg.Logf != nil {
 		p.logf = cfg.Logf
@@ -100,7 +118,7 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 		if err != nil {
 			return nil, err
 		}
-		return &boundConn{packetConn: pc, to: dst}, nil
+		return &boundConn{udpAssoc: pc, to: dst}, nil
 	}
 	return nil, net.UnknownNetworkError(network)
 }
@@ -117,16 +135,13 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 	return pc, nil
 }
 
-func (c *Client) listenPacket(ctx context.Context) (*packetConn, error) {
-	_, s, err := c.pool.openStream(ctx)
+func (c *Client) listenPacket(ctx context.Context) (udpAssoc, error) {
+	// Decision 3C-1: UDP associations never send 0-RTT early data.
+	carrier, s, err := c.pool.openStreamMode(ctx, false)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.Write(proxy.UDPRequest); err != nil {
-		s.Close()
-		return nil, err
-	}
-	return &packetConn{stream: s, buf: make([]byte, proxy.MaxPacket)}, nil
+	return carrier.link.newUDPAssoc(s)
 }
 
 // Warm opens the first connection to the server now, instead of on the first dial.
@@ -229,7 +244,7 @@ func (c *packetConn) SetWriteDeadline(t time.Time) error { return c.stream.SetWr
 // boundConn is a UDP association that sends to one address, as DialContext returns.
 // It reads packets from every source.
 type boundConn struct {
-	*packetConn
+	udpAssoc
 	to proxy.Addr
 }
 

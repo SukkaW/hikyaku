@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/SukkaW/hikyaku/proxy"
+	"github.com/SukkaW/quic-go"
 )
 
 const (
@@ -35,6 +36,8 @@ type replayStream struct {
 	answered   atomic.Bool
 	moving     atomic.Bool // the carrier went silent, so the stream should move
 	closed     atomic.Bool
+	closeCh    chan struct{}
+	closeOnce  sync.Once
 
 	mu      sync.Mutex // serializes Write, buffering and replays
 	started bool
@@ -47,8 +50,8 @@ type replayStream struct {
 }
 
 func newReplayStream(ctx context.Context, p *pool, destination proxy.Addr) (*replayStream, error) {
-	r := &replayStream{pool: p, destination: destination}
-	if err := r.attach(ctx); err != nil {
+	r := &replayStream{pool: p, destination: destination, closeCh: make(chan struct{})}
+	if err := r.attach(ctx, true); err != nil {
 		return nil, err
 	}
 	return r, nil
@@ -56,8 +59,8 @@ func newReplayStream(ctx context.Context, p *pool, destination proxy.Addr) (*rep
 
 // attach opens a stream on the best carrier. A replay resends the request with what
 // the app already sent; a new stream holds its request for the app's first bytes.
-func (r *replayStream) attach(ctx context.Context) error {
-	c, s, err := r.pool.openStream(ctx)
+func (r *replayStream) attach(ctx context.Context, allowEarly bool) error {
+	c, s, err := r.pool.openStreamMode(ctx, allowEarly)
 	if err != nil {
 		return err
 	}
@@ -90,11 +93,49 @@ func (r *replayStream) attach(ctx context.Context) error {
 func (r *replayStream) flushRequest() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.request != nil {
+	if r.request != nil && !r.closed.Load() {
+		r.started = true
+		s, err := r.ensureNonEarlyStreamLocked()
+		if err != nil {
+			r.request = nil
+			return
+		}
 		// A failed write shows up on the stream's next Read or Write.
-		r.stream.Load().Write(r.request)
+		s.Write(r.request)
 		r.request = nil
 	}
+}
+
+// ensureNonEarlyStreamLocked enforces Decision 3C-1: non-TLS streams wait for QUIC
+// 1-RTT handshake completion before sending any bytes, swapping in a fresh 1-RTT stream
+// if 0-RTT was rejected before anything went on the wire. Caller holds r.mu.
+func (r *replayStream) ensureNonEarlyStreamLocked() (*carrierStream, error) {
+	c := r.carrier.Load()
+	s := r.stream.Load()
+	if !c.link.isEarly() {
+		return s, nil
+	}
+	select {
+	case <-c.link.handshakeDone():
+	case <-r.closeCh:
+		return nil, net.ErrClosed
+	case <-r.pool.ctx.Done():
+		return nil, net.ErrClosed
+	}
+	if r.closed.Load() {
+		return nil, net.ErrClosed
+	}
+	if !c.link.was0RTTRejected() && !c.down() {
+		return s, nil
+	}
+	s.Close()
+	nc, ns, err := r.pool.openStreamMode(r.pool.ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	r.stream.Store(ns)
+	r.carrier.Store(nc)
+	return ns, nil
 }
 
 func (r *replayStream) Write(b []byte) (int, error) {
@@ -105,6 +146,8 @@ func (r *replayStream) Write(b []byte) (int, error) {
 		if len(b) >= 2 && b[0] == 0x16 && b[1] == 0x03 {
 			r.replayable.Store(true)
 			r.carrier.Load().track(r)
+		} else if _, err := r.ensureNonEarlyStreamLocked(); err != nil {
+			return 0, err
 		}
 	}
 	if r.replayable.Load() && !r.answered.Load() {
@@ -124,7 +167,7 @@ func (r *replayStream) Write(b []byte) (int, error) {
 		r.request = nil
 	}
 	_, err := s.Write(out)
-	if err != nil && r.replayLocked(s) {
+	if err != nil && r.replayLocked(s, err) {
 		// b went out with the buffer resent on the new stream.
 		return len(b), nil
 	}
@@ -148,7 +191,7 @@ func (r *replayStream) Read(b []byte) (int, error) {
 			return n, err
 		}
 		r.mu.Lock()
-		replayed := err != nil && r.replayLocked(s)
+		replayed := err != nil && r.replayLocked(s, err)
 		r.mu.Unlock()
 		if !replayed {
 			return n, err
@@ -159,13 +202,25 @@ func (r *replayStream) Read(b []byte) (int, error) {
 // replayLocked moves to another carrier if s failed before any response arrived
 // because its carrier is down or went silent, and reports whether to carry on with
 // the new stream. The caller holds r.mu.
-func (r *replayStream) replayLocked(s *carrierStream) bool {
+func (r *replayStream) replayLocked(s *carrierStream, cause error) bool {
 	if s != r.stream.Load() {
 		return true
 	}
 	c := r.carrier.Load()
+	rejected0RTT := errors.Is(cause, quic.Err0RTTRejected)
+	if rejected0RTT && r.request != nil && !r.closed.Load() {
+		// Zero bytes have left the client; wait for 1-RTT and replace the unused stream.
+		if r.flush != nil {
+			r.flush.Stop()
+		}
+		s.Close()
+		if err := r.attach(r.pool.ctx, false); err != nil {
+			return false
+		}
+		return true
+	}
 	if r.answered.Load() || !r.replayable.Load() || r.closed.Load() || r.replays >= maxReplays ||
-		!(c.down() || r.moving.Load()) {
+		!(c.down() || r.moving.Load() || rejected0RTT) {
 		return false
 	}
 	r.replays++
@@ -175,7 +230,7 @@ func (r *replayStream) replayLocked(s *carrierStream) bool {
 		s.Close()
 	}
 	// The app's dial has returned, so only the client's lifetime bounds the move.
-	if err := r.attach(r.pool.ctx); err != nil {
+	if err := r.attach(r.pool.ctx, !rejected0RTT); err != nil {
 		return false
 	}
 	if r.writeClosed {
@@ -229,6 +284,7 @@ func (r *replayStream) abandon(c *carrier) {
 
 func (r *replayStream) Close() error {
 	r.closed.Store(true)
+	r.closeOnce.Do(func() { close(r.closeCh) })
 	if r.flush != nil {
 		r.flush.Stop()
 	}
@@ -242,17 +298,20 @@ func (r *replayStream) CloseWrite() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.writeClosed = true
-	s := r.stream.Load()
 	if r.request != nil {
 		r.flush.Stop()
-		// A failed write shows up on the stream's next Read.
-		s.Write(r.request)
+		r.started = true
+		if s, err := r.ensureNonEarlyStreamLocked(); err == nil {
+			// A failed write shows up on the stream's next Read.
+			s.Write(r.request)
+		}
 		r.request = nil
 	}
-	return s.CloseWrite()
+	return r.stream.Load().CloseWrite()
 }
 
-func (r *replayStream) Abort() { r.stream.Load().Abort() }
+func (r *replayStream) Abort()      { r.stream.Load().Abort() }
+func (r *replayStream) NoDRS() bool { return r.stream.Load().NoDRS() }
 
 func (r *replayStream) LocalAddr() net.Addr               { return r.stream.Load().LocalAddr() }
 func (r *replayStream) RemoteAddr() net.Addr              { return r.stream.Load().RemoteAddr() }

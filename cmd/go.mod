@@ -6,6 +6,7 @@ require (
 	github.com/AdguardTeam/dnsproxy v0.86.0
 	github.com/AdguardTeam/golibs v0.35.13
 	github.com/SukkaW/hikyaku v0.1.1
+	github.com/SukkaW/quic-go v0.66.0-hikyaku.1
 	github.com/miekg/dns v1.1.73
 	github.com/things-go/go-socks5 v0.1.4
 	github.com/xtaci/smux v1.5.58

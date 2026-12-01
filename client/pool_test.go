@@ -243,7 +243,7 @@ func (p *pool) acked() int {
 	defer p.mu.Unlock()
 	n := 0
 	for _, c := range p.carriers {
-		if c != nil && c.conn.Acked() {
+		if c != nil && c.acked() {
 			n++
 		}
 	}

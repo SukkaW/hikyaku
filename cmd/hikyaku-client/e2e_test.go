@@ -59,6 +59,10 @@ func startServer(t testing.TB, psk string) string {
 }
 
 func startClient(t testing.TB, server string, psk []byte) socksClient {
+	return startClientTransport(t, server, psk, "tcp")
+}
+
+func startClientTransport(t testing.TB, server string, psk []byte, transport string) socksClient {
 	t.Helper()
 	host, port, err := net.SplitHostPort(server)
 	if err != nil {
@@ -68,7 +72,13 @@ func startClient(t testing.TB, server string, psk []byte) socksClient {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := client.New(client.Config{Server: host, Port: uint16(portNumber), PSK: string(psk), MaxCarriers: 2})
+	c, err := client.New(client.Config{
+		Server:      host,
+		Port:        uint16(portNumber),
+		PSK:         string(psk),
+		Transport:   transport,
+		MaxCarriers: 2,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +96,15 @@ func TestEndToEnd(t *testing.T) {
 	key := make([]byte, 32)
 	rand.Read(key)
 	psk := base64.StdEncoding.EncodeToString(key)
-	client := startClient(t, startServer(t, psk), []byte(psk))
+	server := startServer(t, psk)
+	for _, transport := range []string{"tcp", "quic"} {
+		t.Run(transport, func(t *testing.T) {
+			testEndToEndTransport(t, startClientTransport(t, server, []byte(psk), transport))
+		})
+	}
+}
+
+func testEndToEndTransport(t *testing.T, client socksClient) {
 
 	t.Run("fetch", func(t *testing.T) {
 		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

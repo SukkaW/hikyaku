@@ -63,6 +63,7 @@ var errNoCarrier = errors.New("no carrier is ready")
 
 type carrier struct {
 	slot    int
+	link    carrierLink
 	session *smux.Session
 	conn    *proxy.Conn
 	ready   time.Time
@@ -99,10 +100,13 @@ type sample struct {
 // standby until their slot has a replacement. A slot closes again only once its
 // carrier has gone idle, as set by idleTimeout and closeIdle.
 type pool struct {
-	server string
-	psk    []byte
-	dialer func(ctx context.Context, network, address string) (net.Conn, error)
-	logf   func(level Level, format string, args ...any)
+	server       string
+	psk          []byte
+	transport    string
+	dialer       func(ctx context.Context, network, address string) (net.Conn, error)
+	packetDialer func(ctx context.Context, network, address string) (net.PacketConn, error)
+	quic         *quicState
+	logf         func(level Level, format string, args ...any)
 	// idleTimeout closes a carrier that has carried no stream for this long; 0 never does.
 	idleTimeout time.Duration
 	closeIdle   atomic.Bool // close each carrier shortly after its last stream ends
@@ -176,7 +180,7 @@ func (p *pool) maintain(slot int) {
 		silent := v == silent || v == noAck
 		switch {
 		case c.retired.Load():
-			c.session.Close()
+			c.close()
 			p.mu.Lock()
 			p.carriers[slot], p.opened[slot] = nil, false
 			p.mu.Unlock()
@@ -193,7 +197,7 @@ func (p *pool) maintain(slot int) {
 			p.logf(LevelInfo, "carrier %d: slower than the best other carrier while quiet for %d checks after %s, standing by",
 				slot, slowStrikes, c.lifetime())
 			go p.retire(c)
-		case silent && c.conn.Acked():
+		case silent && c.acked():
 			p.toStandby(c)
 			c.moveUnanswered()
 			if v == noAck {
@@ -206,7 +210,7 @@ func (p *pool) maintain(slot int) {
 			// Never acknowledged, so it has not proven it reaches the server; failing
 			// its streams now lets apps retry instead of waiting on a dead standby.
 			p.set(slot, nil)
-			c.session.Close()
+			c.close()
 			p.logf(LevelWarn, "carrier %d: no acknowledgement after %s, closing", slot, c.lifetime())
 		default:
 			p.set(slot, nil)
@@ -217,7 +221,7 @@ func (p *pool) maintain(slot int) {
 		// away by a server that is shutting down is redialed at once, as its successor may
 		// already be listening; the old server closed its listener first, so it is not
 		// reached again, and a refused dial backs off.
-		if c.conn.Acked() {
+		if c.acked() {
 			backoff = 0
 		} else {
 			backoff = min(max(2*backoff, minBackoff), maxBackoff)
@@ -268,32 +272,26 @@ func (p *pool) replaced(slot int) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	c := p.carriers[slot]
-	return c != nil && c.conn.Acked() || !p.opened[slot]
+	return c != nil && c.acked() || !p.opened[slot]
 }
 
 func (p *pool) dial() (*carrier, error) {
-	ctx, cancel := context.WithTimeout(p.ctx, dialTimeout)
-	conn, err := p.dialer(ctx, "tcp", p.server)
-	cancel()
-	if err != nil {
-		return nil, err
+	if p.transport == "quic" {
+		return p.dialQUIC()
 	}
-	pc, err := proxy.ClientHandshake(conn, p.psk)
-	if err != nil {
-		conn.Close()
-		return nil, err
-	}
-	c := &carrier{conn: pc, pings: make(map[uint32]ping), pingNow: make(chan bool, 1)}
-	pc.OnControl(c.control)
-	session, err := smux.Client(pc, proxy.MuxConfig())
-	if err != nil {
-		conn.Close()
-		return nil, err
-	}
-	c.session, c.ready = session, time.Now()
-	go c.sendPings()
-	return c, nil
+	return p.dialTCP()
 }
+
+func (c *carrier) acked() bool                    { return c.link.acked() }
+func (c *carrier) close() error                   { return c.link.close() }
+func (c *carrier) closeChan() <-chan struct{}     { return c.link.closeChan() }
+func (c *carrier) isClosed() bool                 { return c.link.isClosed() }
+func (c *carrier) readErr() error                 { return c.link.readErr() }
+func (c *carrier) numStreams() int                { return c.link.numStreams() }
+func (c *carrier) lastData() time.Time            { return c.link.lastData() }
+func (c *carrier) lastSent() time.Time            { return c.link.lastSent() }
+func (c *carrier) receivingData() bool            { return c.link.receivingData() }
+func (c *carrier) warmPing() time.Duration        { return c.link.warmPingInterval() }
 
 func (c *carrier) lifetime() time.Duration {
 	return time.Since(c.ready).Round(time.Second)
@@ -302,7 +300,7 @@ func (c *carrier) lifetime() time.Duration {
 // closeReason explains why the session ended; one the pool closed itself reaches
 // the reader as net.ErrClosed.
 func (c *carrier) closeReason() string {
-	if err := c.conn.ReadErr(); err != nil && !errors.Is(err, net.ErrClosed) {
+	if err := c.readErr(); err != nil && !errors.Is(err, net.ErrClosed) {
 		return err.Error()
 	}
 	return "closed"
@@ -311,7 +309,7 @@ func (c *carrier) closeReason() string {
 // down reports whether c can carry no more streams. smux reports a failed connection
 // to its streams but leaves the session open until watch closes it.
 func (c *carrier) down() bool {
-	return c.session.IsClosed() || c.conn.ReadErr() != nil
+	return c.isClosed() || c.readErr() != nil
 }
 
 // usable reports whether c may take new streams: it is up and its server has not sent
@@ -327,27 +325,7 @@ func (c *carrier) control(cmd byte, body []byte) {
 		if len(body) != 4 {
 			return
 		}
-		id := binary.BigEndian.Uint32(body)
-		c.mu.Lock()
-		pg, ok := c.pings[id]
-		delete(c.pings, id)
-		// The server answers pings in order and drops them when it falls behind, so an
-		// older ping still waiting will never be answered.
-		for older := range c.pings {
-			if older < id {
-				delete(c.pings, older)
-			}
-		}
-		if ok && pg.quiet {
-			c.quiet = append(c.quiet, sample{time.Now(), time.Since(pg.sent)})
-			if len(c.quiet) > quietSamples {
-				c.quiet = c.quiet[1:]
-			}
-		}
-		c.mu.Unlock()
-		if ok {
-			c.sample(time.Since(pg.sent))
-		}
+		c.onPong(binary.BigEndian.Uint32(body))
 	case proxy.CtrlGoAway:
 		reason := "server going away"
 		if len(body) >= 2 && len(body) >= 2+int(body[1]) {
@@ -363,9 +341,32 @@ func (c *carrier) control(cmd byte, body []byte) {
 				// Marked here, before smux reads the FIN that follows the RESET.
 				s.reset.Store(true)
 				// Closing writes a FIN, which must not block this reading goroutine.
-				go s.Stream.Close()
+				go s.raw.Close()
 			}
 		}
+	}
+}
+
+func (c *carrier) onPong(id uint32) {
+	c.mu.Lock()
+	pg, ok := c.pings[id]
+	delete(c.pings, id)
+	// The server answers pings in order and drops them when it falls behind, so an
+	// older ping still waiting will never be answered.
+	for older := range c.pings {
+		if older < id {
+			delete(c.pings, older)
+		}
+	}
+	if ok && pg.quiet {
+		c.quiet = append(c.quiet, sample{time.Now(), time.Since(pg.sent)})
+		if len(c.quiet) > quietSamples {
+			c.quiet = c.quiet[1:]
+		}
+	}
+	c.mu.Unlock()
+	if ok {
+		c.sample(time.Since(pg.sent))
 	}
 }
 
@@ -376,24 +377,28 @@ func (c *carrier) sendPings() {
 	for {
 		select {
 		case quiet := <-c.pingNow:
+			if !c.link.canPing() {
+				continue
+			}
 			c.mu.Lock()
 			id := c.nextPing
 			c.nextPing++
 			c.pings[id] = ping{sent: time.Now(), quiet: quiet}
 			c.mu.Unlock()
-			var body [4]byte
-			binary.BigEndian.PutUint32(body[:], id)
-			if c.conn.WriteControl(proxy.CtrlPing, body[:]) != nil {
+			if c.link.sendPing(id) != nil {
 				return
 			}
-		case <-c.session.CloseChan():
+		case <-c.closeChan():
 			return
 		}
 	}
 }
 
 func (c *carrier) ping(now time.Time) {
-	quiet := !c.conn.ReceivingData() && now.Sub(c.conn.LastData()) >= quietAfter && now.Sub(c.conn.LastSent()) >= quietAfter
+	if !c.link.canPing() {
+		return
+	}
+	quiet := !c.receivingData() && now.Sub(c.lastData()) >= quietAfter && now.Sub(c.lastSent()) >= quietAfter
 	select {
 	case c.pingNow <- quiet:
 	default:
@@ -420,11 +425,15 @@ func (c *carrier) quietMedian(now time.Time) (time.Duration, bool) {
 // pingInterval picks how often to ping a carrier from how long ago its last smux
 // data arrived, how long ago its last stream closed, and how many it has open.
 func pingInterval(sinceData, sinceStream time.Duration, streams int) time.Duration {
+	return pingIntervalFor(warmPing, sinceData, sinceStream, streams)
+}
+
+func pingIntervalFor(warm, sinceData, sinceStream time.Duration, streams int) time.Duration {
 	switch {
 	case sinceData < quietAfter:
 		return busyPing
 	case streams > 0 || sinceStream < warmFor:
-		return warmPing
+		return warm
 	default:
 		return coldPing
 	}
@@ -446,7 +455,7 @@ func (c *carrier) pongOverdue(d time.Duration) bool {
 // data for as long. A busy carrier's pong can wait behind its own queue while its
 // data keeps arriving, which proves it alive.
 func (c *carrier) unresponsive(d time.Duration) bool {
-	return c.pongOverdue(d) && time.Since(c.conn.LastData()) >= d
+	return c.pongOverdue(d) && time.Since(c.lastData()) >= d
 }
 
 // ackOverdue reports whether a stream has waited past c's reply deadline for its
@@ -454,7 +463,7 @@ func (c *carrier) unresponsive(d time.Duration) bool {
 // acknowledgement can wait behind a busy carrier's own queue.
 func (c *carrier) ackOverdue() bool {
 	d := c.replyDeadline()
-	if time.Since(c.conn.LastData()) < d {
+	if time.Since(c.lastData()) < d {
 		return false
 	}
 	c.mu.Lock()
@@ -500,16 +509,16 @@ func (p *pool) watch(c *carrier) verdict {
 	lastSlowCheck, lastLog := time.Now(), time.Now()
 	for {
 		select {
-		case <-c.session.CloseChan():
+		case <-c.closeChan():
 			return closed
 		case <-p.ctx.Done():
-			c.session.Close()
+			c.close()
 			return closed
 		case <-tick.C:
 			now := time.Now()
 			// smux reports a dead connection to its streams but leaves the session open.
-			if c.conn.ReadErr() != nil {
-				c.session.Close()
+			if c.readErr() != nil {
+				c.close()
 				return closed
 			}
 			if c.goaway.Load() != nil {
@@ -523,7 +532,7 @@ func (p *pool) watch(c *carrier) verdict {
 			// Ticks are healthCheck apart, so half a tick of slack keeps a tick that lands
 			// just short of the interval from pushing the ping to the next one, which would
 			// turn the 0.5 s warm ping into one a second.
-			interval := pingInterval(now.Sub(c.conn.LastData()), sinceStream, c.session.NumStreams())
+			interval := pingIntervalFor(c.warmPing(), now.Sub(c.lastData()), sinceStream, c.numStreams())
 			if now.Sub(lastPing) >= interval-healthCheck/2 {
 				lastPing = now
 				c.ping(now)
@@ -535,10 +544,10 @@ func (p *pool) watch(c *carrier) verdict {
 			// A link-wide outage looks the same on every carrier, so while it lasts only
 			// acknowledged carriers go to standby, keeping their streams; new carriers
 			// keep waiting for their acknowledgement and the other rules wait too.
-			if c.conn.Acked() && c.unresponsive(c.replyDeadline()) {
+			if c.acked() && c.unresponsive(c.replyDeadline()) {
 				return silent
 			}
-			if !c.conn.Acked() && !quiet && now.Sub(c.ready) >= suspectAfter {
+			if !c.acked() && !quiet && now.Sub(c.ready) >= suspectAfter {
 				return silent
 			}
 			if quiet {
@@ -565,7 +574,7 @@ func (p *pool) watch(c *carrier) verdict {
 				srtt := c.srtt
 				c.mu.Unlock()
 				p.logf(LevelDebug, "carrier %d: rtt %s, reply deadline %s, %d streams", c.slot, srtt.Round(time.Millisecond),
-					c.replyDeadline().Round(time.Millisecond), c.session.NumStreams())
+					c.replyDeadline().Round(time.Millisecond), c.numStreams())
 			}
 		}
 	}
@@ -574,7 +583,7 @@ func (p *pool) watch(c *carrier) verdict {
 // idle reports whether c should close for carrying no stream: shortly after its last
 // stream ended while idle carriers are not kept, or once idleTimeout has passed.
 func (p *pool) idle(c *carrier, now time.Time) bool {
-	if c.session.NumStreams() > 0 {
+	if c.numStreams() > 0 {
 		return false
 	}
 	since := now.Sub(c.ready)
@@ -593,13 +602,13 @@ func (p *pool) idle(c *carrier, now time.Time) bool {
 func (p *pool) slower(c *carrier) bool {
 	now := time.Now()
 	mine, ok := c.quietMedian(now)
-	if !c.conn.Acked() || !ok {
+	if !c.acked() || !ok {
 		return false
 	}
 	p.mu.Lock()
 	best := time.Duration(-1)
 	for _, o := range p.carriers {
-		if o == nil || o == c || !o.conn.Acked() || o.session.IsClosed() {
+		if o == nil || o == c || !o.acked() || o.isClosed() {
 			continue
 		}
 		if m, ok := o.quietMedian(now); ok && (best < 0 || m < best) {
@@ -623,7 +632,7 @@ func (p *pool) linkQuiet() bool {
 	defer p.mu.Unlock()
 	seen := false
 	for _, c := range slices.Concat(p.carriers, p.standby) {
-		if c == nil || !c.conn.Acked() || c.session.IsClosed() {
+		if c == nil || !c.acked() || c.isClosed() {
 			continue
 		}
 		if !c.unresponsive(c.replyDeadline()) {
@@ -652,11 +661,11 @@ func (p *pool) probeOutage() {
 				continue
 			}
 			deadline := time.Now().Add(probeWait)
-			for !c.conn.Acked() && !c.session.IsClosed() && time.Now().Before(deadline) && p.ctx.Err() == nil {
+			for !c.acked() && !c.isClosed() && time.Now().Before(deadline) && p.ctx.Err() == nil {
 				time.Sleep(carrierPoll)
 			}
-			if !c.conn.Acked() {
-				c.session.Close()
+			if !c.acked() {
+				c.close()
 				continue
 			}
 			p.mu.Lock()
@@ -684,24 +693,24 @@ func (p *pool) retire(c *carrier) {
 	}()
 	for {
 		select {
-		case <-c.session.CloseChan():
+		case <-c.closeChan():
 			p.logf(LevelInfo, "carrier %d: standby closed after %s: %s", c.slot, c.lifetime(), c.closeReason())
 			return
 		case <-p.ctx.Done():
-			c.session.Close()
+			c.close()
 			return
 		case <-tick.C:
-			if c.conn.ReadErr() != nil {
-				c.session.Close()
+			if c.readErr() != nil {
+				c.close()
 				continue
 			}
-			if c.session.NumStreams() == 0 && p.replaced(c.slot) {
-				c.session.Close()
+			if c.numStreams() == 0 && p.replaced(c.slot) {
+				c.close()
 				p.logf(LevelDebug, "carrier %d: standby retired after %s", c.slot, c.lifetime())
 				return
 			}
 			if c.pongOverdue(deadAfter) {
-				c.session.Close()
+				c.close()
 				p.logf(LevelWarn, "carrier %d: standby closed after %s: no pong for %s", c.slot, c.lifetime(), deadAfter)
 				return
 			}
@@ -714,6 +723,10 @@ func (p *pool) retire(c *carrier) {
 // after start or an outage, so the stream rides the new carrier's first flight. It
 // waits up to carrierWait, and no longer than ctx allows.
 func (p *pool) openStream(ctx context.Context) (*carrier, *carrierStream, error) {
+	return p.openStreamMode(ctx, true)
+}
+
+func (p *pool) openStreamMode(ctx context.Context, allowEarly bool) (*carrier, *carrierStream, error) {
 	deadline := time.NewTimer(carrierWait)
 	defer deadline.Stop()
 	for {
@@ -727,10 +740,10 @@ func (p *pool) openStream(ctx context.Context) (*carrier, *carrierStream, error)
 		p.mu.Lock()
 		changed := p.changed
 		p.mu.Unlock()
-		if c := p.pick(); c != nil {
+		if c := p.pickMode(allowEarly); c != nil {
 			// One that failed since it was picked waits for another, like one not ready yet.
-			if s, err := c.session.OpenStream(); err == nil {
-				return c, c.newStream(s), nil
+			if s, err := c.link.openStream(); err == nil {
+				return c, c.newRawStream(s), nil
 			}
 		}
 		select {
@@ -746,13 +759,17 @@ func (p *pool) openStream(ctx context.Context) (*carrier, *carrierStream, error)
 }
 
 func (p *pool) pick() *carrier {
+	return p.pickMode(true)
+}
+
+func (p *pool) pickMode(allowEarly bool) *carrier {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !slices.Contains(p.opened, true) {
 		p.grow()
 	}
 	best := quickest(p.carriers)
-	if best != nil && !p.closeIdle.Load() && (best.session.NumStreams() > 0 || !p.spare(best)) {
+	if best != nil && !p.closeIdle.Load() && (best.numStreams() > 0 || !p.spare(best)) {
 		// Keep an idle carrier in reserve: open another in the background as soon as
 		// this one takes a stream, so a request that arrives during a long download
 		// gets a carrier of its own instead of queueing behind it. Unless idle carriers
@@ -766,7 +783,11 @@ func (p *pool) pick() *carrier {
 		best = fewestStreams(p.standby, func(c *carrier) bool { return !c.unresponsive(c.replyDeadline()) })
 	}
 	if best == nil {
-		best = fewestStreams(p.carriers, nil)
+		var eligible func(*carrier) bool
+		if !allowEarly {
+			eligible = func(c *carrier) bool { return !c.link.isEarly() }
+		}
+		best = fewestStreams(p.carriers, eligible)
 	}
 	return best
 }
@@ -778,7 +799,7 @@ func (p *pool) spare(c *carrier) bool {
 		if !opened || slot == c.slot {
 			continue
 		}
-		if o := p.carriers[slot]; o == nil || !o.conn.Acked() || o.session.NumStreams() == 0 {
+		if o := p.carriers[slot]; o == nil || !o.acked() || o.numStreams() == 0 {
 			return true
 		}
 	}
@@ -792,7 +813,7 @@ func (p *pool) reset() {
 	p.mu.Unlock()
 	for _, c := range carriers {
 		if c != nil {
-			c.session.Close()
+			c.close()
 		}
 	}
 }
@@ -803,9 +824,9 @@ func (p *pool) closeIdleCarriers() {
 	carriers := slices.Concat(p.carriers, p.standby)
 	p.mu.Unlock()
 	for _, c := range carriers {
-		if c != nil && c.session.NumStreams() == 0 {
+		if c != nil && c.numStreams() == 0 {
 			c.retired.Store(true)
-			c.session.Close()
+			c.close()
 		}
 	}
 }
@@ -823,7 +844,7 @@ func fewestStreams(carriers []*carrier, eligible func(*carrier) bool) *carrier {
 		if c == nil || !c.usable() || (eligible != nil && !eligible(c)) {
 			continue
 		}
-		if best == nil || c.session.NumStreams() < best.session.NumStreams() {
+		if best == nil || c.numStreams() < best.numStreams() {
 			best = c
 		}
 	}
@@ -838,12 +859,12 @@ func quickest(carriers []*carrier) *carrier {
 	var waits []time.Duration
 	var streams []int
 	for _, c := range carriers {
-		if c == nil || !c.usable() || !c.conn.Acked() {
+		if c == nil || !c.usable() || !c.acked() {
 			continue
 		}
 		acked = append(acked, c)
 		waits = append(waits, c.expectedWait(now))
-		streams = append(streams, c.session.NumStreams())
+		streams = append(streams, c.numStreams())
 	}
 	if len(acked) == 0 {
 		return nil
@@ -898,7 +919,7 @@ func (c *carrier) expectedWait(now time.Time) time.Duration {
 // stream: the acknowledgement becomes a round-trip sample for its carrier, and a
 // failed result ends the stream with the server's reason.
 type carrierStream struct {
-	*smux.Stream
+	raw       rawStream
 	c         *carrier
 	opened    time.Time
 	requested atomic.Int64 // unix nanoseconds of the first write, which carries the request
@@ -907,28 +928,55 @@ type carrierStream struct {
 }
 
 func (c *carrier) newStream(s *smux.Stream) *carrierStream {
-	cs := &carrierStream{Stream: s, c: c, opened: time.Now()}
+	return c.newRawStream(&tcpRawStream{Stream: s, conn: c.conn})
+}
+
+func (c *carrier) newRawStream(s rawStream) *carrierStream {
+	cs := &carrierStream{raw: s, c: c, opened: time.Now()}
 	c.mu.Lock()
 	if c.waiting == nil {
 		c.waiting = make(map[*carrierStream]time.Time)
 	}
 	c.waiting[cs] = cs.opened
-	if c.streams == nil {
-		c.streams = make(map[uint32]*carrierStream)
+	if s.hasResetID() {
+		if c.streams == nil {
+			c.streams = make(map[uint32]*carrierStream)
+		}
+		c.streams[s.streamID()] = cs
 	}
-	c.streams[s.ID()] = cs
 	c.mu.Unlock()
 	return cs
 }
 
 func (s *carrierStream) Write(b []byte) (int, error) {
 	s.requested.CompareAndSwap(0, time.Now().UnixNano())
-	n, err := s.Stream.Write(b)
+	n, err := s.raw.Write(b)
 	// Reported as the reset it is, so the relay does not send a RESET back.
 	if err != nil && s.reset.Load() {
 		err = proxy.ErrReset
 	}
 	return n, err
+}
+
+func (s *carrierStream) readHeader() error {
+	if s.answered {
+		return nil
+	}
+	if err := proxy.ReadAck(s.raw); err != nil {
+		if s.reset.Load() {
+			return proxy.ErrReset
+		}
+		return err
+	}
+	s.c.acknowledged(s, time.Since(time.Unix(0, s.requested.Load())))
+	if err := proxy.ReadResult(s.raw); err != nil {
+		if s.reset.Load() {
+			return proxy.ErrReset
+		}
+		return err
+	}
+	s.answered = true
+	return nil
 }
 
 func (s *carrierStream) Read(b []byte) (n int, err error) {
@@ -938,33 +986,37 @@ func (s *carrierStream) Read(b []byte) (n int, err error) {
 		}
 	}()
 	if !s.answered {
-		if err := proxy.ReadAck(s.Stream); err != nil {
+		if err := s.readHeader(); err != nil {
 			return 0, err
 		}
-		s.c.acknowledged(s, time.Since(time.Unix(0, s.requested.Load())))
-		if err := proxy.ReadResult(s.Stream); err != nil {
-			return 0, err
-		}
-		s.answered = true
 	}
-	return s.Stream.Read(b)
+	return s.raw.Read(b)
 }
 
 func (s *carrierStream) Close() error {
 	s.c.mu.Lock()
 	delete(s.c.waiting, s)
-	delete(s.c.streams, s.ID())
+	if s.raw.hasResetID() {
+		delete(s.c.streams, s.raw.streamID())
+	}
 	s.c.mu.Unlock()
 	s.c.lastStream.Store(time.Now().UnixNano())
-	return s.Stream.Close()
+	return s.raw.Close()
 }
 
-// Abort resets the server's end of the stream too. It writes the RESET before the
-// relay closes the stream, so it reaches the server ahead of the stream's FIN; a
-// carrier whose writes are stuck holds the relay until the pool closes it.
-func (s *carrierStream) Abort() {
-	s.c.conn.WriteControl(proxy.CtrlReset, proxy.ResetBody(s.ID(), proxy.ResetAborted))
+func (s *carrierStream) CloseWrite() error               { return s.raw.CloseWrite() }
+func (s *carrierStream) LocalAddr() net.Addr             { return s.raw.LocalAddr() }
+func (s *carrierStream) RemoteAddr() net.Addr            { return s.raw.RemoteAddr() }
+func (s *carrierStream) SetDeadline(t time.Time) error   { return s.raw.SetDeadline(t) }
+func (s *carrierStream) SetReadDeadline(t time.Time) error {
+	return s.raw.SetReadDeadline(t)
 }
+func (s *carrierStream) SetWriteDeadline(t time.Time) error {
+	return s.raw.SetWriteDeadline(t)
+}
+func (s *carrierStream) Abort()      { s.raw.abort() }
+func (s *carrierStream) NoDRS() bool { return s.raw.noDRS() }
+func (s *carrierStream) ID() uint32  { return s.raw.streamID() }
 
 func (c *carrier) acknowledged(s *carrierStream, rtt time.Duration) {
 	c.mu.Lock()

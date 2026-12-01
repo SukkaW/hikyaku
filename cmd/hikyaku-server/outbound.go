@@ -25,6 +25,10 @@ func newOutbound() *outbound {
 }
 
 func (o *outbound) handle(stream net.Conn) {
+	o.handleWithUDP(stream, o.relayUDP)
+}
+
+func (o *outbound) handleWithUDP(stream net.Conn, onUDP func(net.Conn)) {
 	defer stream.Close()
 	stream.SetReadDeadline(time.Now().Add(headerTimeout))
 	destination, udp, err := proxy.ReadRequest(stream)
@@ -37,7 +41,7 @@ func (o *outbound) handle(stream net.Conn) {
 	}
 
 	if udp {
-		o.relayUDP(stream)
+		onUDP(stream)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
