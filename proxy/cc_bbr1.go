@@ -4,7 +4,7 @@ import (
 	"math/rand/v2"
 	"time"
 
-	"github.com/SukkaW/quic-go/congestion"
+	"github.com/SukkaLab/quic-go/congestion"
 )
 
 // BBRv1 congestion controller adapted for quic-go's CongestionControlEx interface.

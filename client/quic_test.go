@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SukkaLab/quic-go"
 	"github.com/SukkaW/hikyaku/proxy"
-	"github.com/SukkaW/quic-go"
 )
 
 func newQUICTestClient(t *testing.T, server, psk string, edit func(*Config)) *Client {

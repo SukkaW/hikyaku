@@ -9,8 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/SukkaLab/quic-go"
 	"github.com/SukkaW/hikyaku/proxy"
-	"github.com/SukkaW/quic-go"
 )
 
 func serveQUIC(ln *quic.EarlyListener, out *outbound) error {

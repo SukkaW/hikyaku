@@ -4,7 +4,7 @@ import (
 	"math"
 	"time"
 
-	"github.com/SukkaW/quic-go/congestion"
+	"github.com/SukkaLab/quic-go/congestion"
 )
 
 const (

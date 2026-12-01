@@ -19,9 +19,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SukkaLab/quic-go"
+	"github.com/SukkaLab/quic-go/quicvarint"
 	"github.com/SukkaW/hikyaku/proxy"
-	"github.com/SukkaW/quic-go"
-	"github.com/SukkaW/quic-go/quicvarint"
 )
 
 func TestQUICServerPingPongAndGoAway(t *testing.T) {

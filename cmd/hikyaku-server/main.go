@@ -14,8 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/SukkaLab/quic-go"
 	"github.com/SukkaW/hikyaku/proxy"
-	"github.com/SukkaW/quic-go"
 	"github.com/xtaci/smux"
 )
 

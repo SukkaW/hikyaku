@@ -10,9 +10,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/SukkaW/quic-go"
-	"github.com/SukkaW/quic-go/congestion"
-	"github.com/SukkaW/quic-go/quicvarint"
+	"github.com/SukkaLab/quic-go"
+	"github.com/SukkaLab/quic-go/congestion"
+	"github.com/SukkaLab/quic-go/quicvarint"
 )
 
 const (

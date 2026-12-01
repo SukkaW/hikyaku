@@ -1,6 +1,6 @@
 package proxy
 
-import "github.com/SukkaW/quic-go/congestion"
+import "github.com/SukkaLab/quic-go/congestion"
 
 // QUICCongestionFactory returns the congestion controller factory for QUIC carriers
 // (BBRv1 with a 64-packet initial window).

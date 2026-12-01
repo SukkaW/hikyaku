@@ -13,8 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/SukkaLab/quic-go"
 	"github.com/SukkaW/hikyaku/proxy"
-	"github.com/SukkaW/quic-go"
 )
 
 // Decision 5A: QUIC retains congestion window across idle pauses, so warm pings run

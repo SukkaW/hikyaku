@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SukkaW/quic-go"
-	"github.com/SukkaW/quic-go/congestion"
+	"github.com/SukkaLab/quic-go"
+	"github.com/SukkaLab/quic-go/congestion"
 )
 
 func TestQUICEd25519MTLSAndWrongPSK(t *testing.T) {
