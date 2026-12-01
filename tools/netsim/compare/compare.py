@@ -238,6 +238,25 @@ def hikyaku(run, cc):
     return lambda: spawn(run, client, "hikyaku-client", "client"), "127.0.0.1:1080", cc[0]
 
 
+def hikyaku_quic(run, _cc, cc_algo=None, iw=None, carriers=None):
+    psk = secrets.token_urlsafe(24)
+    algo = cc_algo or opts.quic_cc
+    init_cwnd = iw if iw is not None else opts.quic_iw
+    n_carriers = carriers if carriers is not None else opts.quic_carriers
+    env = {}
+    if algo:
+        env["HIKYAKU_QUIC_CC"] = algo
+    if init_cwnd:
+        env["HIKYAKU_QUIC_IW"] = str(init_cwnd)
+    spawn(run, [os.path.join(opts.hikyaku, "hikyaku-server"), "-listen", f"{run.server}:8445", "-psk", psk],
+          "hikyaku-server", "server", env)
+    wait_listening(run, "udp", 8445)
+    client = [os.path.join(opts.hikyaku, "hikyaku-client"), "-listen", "127.0.0.1:1080", "-server",
+              f"{run.server}:8445", "-psk", psk, "-transport", "quic", "-carriers", str(n_carriers)]
+    label = f"quic:{algo or 'bbr1'}" + (f":iw{init_cwnd}" if init_cwnd else "") + f":c{n_carriers}"
+    return lambda: spawn(run, client, "hikyaku-client", "client", env), "127.0.0.1:1080", label
+
+
 def satmux(run, cc):
     psk = secrets.token_hex(32)
     spawn(run, ["python3", opts.satmux, "server", "--host", run.server, "--port", "8444"], "satmux-server", "server",
@@ -275,7 +294,17 @@ def direct(run, cc):
     return lambda: None, None, cc[1]
 
 
-SYSTEMS = {"hikyaku": hikyaku, "satmux": satmux, "tuic": tuic, "direct": direct}
+SYSTEMS = {
+    "hikyaku": hikyaku,
+    "hikyaku-quic": hikyaku_quic,
+    "hikyaku-quic-bbr1": lambda r, c: hikyaku_quic(r, c, cc_algo="bbr1"),
+    "hikyaku-quic-bbr1c": lambda r, c: hikyaku_quic(r, c, cc_algo="bbr1-conservative"),
+    "hikyaku-quic-bbr3": lambda r, c: hikyaku_quic(r, c, cc_algo="bbr3"),
+    "hikyaku-quic-reno": lambda r, c: hikyaku_quic(r, c, cc_algo="reno"),
+    "satmux": satmux,
+    "tuic": tuic,
+    "direct": direct,
+}
 
 
 def measure(run, start_client, socks, size):
@@ -372,7 +401,7 @@ def execute(run, netsim_args, size):
                 f"past the {START_OFFSET_S}s start offset")
         result = measure(run, start_client, socks, size)
         result["congestion_control"] = congestion
-        if run.system == "hikyaku":
+        if run.system == "hikyaku" or run.system.startswith("hikyaku-quic"):
             with open(run.path("hikyaku-client.log")) as f:
                 log = f.read()
             result["carrier_events"] = {k: log.count(v) for k, v in CARRIER_EVENTS.items()}
@@ -435,7 +464,10 @@ def main():
     ap.add_argument("--certs", default="/tmp/netsim-certs")
     ap.add_argument("--out", default="/tmp/netsim-out")
     ap.add_argument("--profiles", default=",".join(PROFILES))
-    ap.add_argument("--systems", default=",".join(SYSTEMS))
+    ap.add_argument("--systems", default="hikyaku,hikyaku-quic,satmux,tuic,direct")
+    ap.add_argument("--quic-cc", default="", help="HIKYAKU_QUIC_CC override for hikyaku-quic")
+    ap.add_argument("--quic-iw", type=int, default=0, help="HIKYAKU_QUIC_IW override for hikyaku-quic")
+    ap.add_argument("--quic-carriers", type=int, default=4, help="carrier count for hikyaku-quic")
     ap.add_argument("--sequential", action="store_true", help="run one system and profile at a time")
     ap.add_argument("--quick", action="store_true", help="fewer samples, about 15 s per GEO run, for prototyping")
     ap.add_argument("--server-sysctl", action="append", default=[], metavar="KEY=VALUE",
